@@ -28,6 +28,16 @@ esp_err_t i2c_bus_init(int sda_gpio, int scl_gpio, uint32_t hz)
 esp_err_t i2c_dev_open(i2c_dev_t *d, uint8_t addr, uint32_t hz)
 {
     if (!s_bus) return ESP_ERR_INVALID_STATE;
+
+    /* 同一个地址已经开过就直接复用。传感器没接时上层每 3 s 重试一次，
+     * 每次都 add_device 会不断泄漏 bus 上的 device handle。 */
+    if (d->open && d->dev && d->addr == addr) return ESP_OK;
+    if (d->open && d->dev) {
+        i2c_master_bus_rm_device(d->dev);      /* 换地址（0x46 → 0x47 这种）：先摘旧的 */
+        d->dev = NULL;
+        d->open = false;
+    }
+
     d->addr = addr;
     i2c_device_config_t cfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,

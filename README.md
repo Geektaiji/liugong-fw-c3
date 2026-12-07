@@ -1,18 +1,26 @@
-# 刘工计步 · 爬楼传感器固件（ESP32-C3 + MPU-6050 + SPL06-001）
+# 刘工计步 · 爬楼传感器固件（ESP32-C3 + ICM-42688-P + BMP-581）
 
 配合手机 App [Geektaiji/liugong-jibu](https://github.com/Geektaiji/liugong-jibu) v1.7.0 使用：
 App 爬楼页的「连接蓝牙硬件」搜到本设备后，台阶数 / 楼层 / 爬楼用时以本设备读数为准。
 
-## 现在到哪一步了（2026-12-06）
+传感器两套硬件共用一份代码，`main/main.c` 顶部两个开关切换：
+
+| 开关 | =1（当前默认） | =0（旧件，仍可编） |
+|---|---|---|
+| `USE_ICM42688` | ICM-42688-P，±8 g / ±500 dps / 100 Hz | MPU-6050 |
+| `USE_BMP581` | BMP-581，20 Hz / 32 倍过采样，片内已补偿 | SPL06-001 |
+
+## 现在到哪一步了（2026-12-07）
 
 ```
 [x] 硬件选型、引脚分配、接线图（PDF 在 App 仓库 docs/爬楼传感器接线图.pdf）
-[x] 固件骨架：I2C + MPU-6050 + SPL06 + 爬楼判定 + NimBLE GATT + 按键/LED/电池
+[x] 固件骨架：I2C + 爬楼判定 + NimBLE GATT + 按键/LED/电池（原 MPU-6050 + SPL06）
 [x] 编译通过（IDF 5.4.2，app 586 KB，分区余量 62%），烧写并校验 hash
 [x] 板上跑起来：BLE 广播 LG-STEP-2010，手机 App 已成功连接（用户确认）
-[ ] 焊上两个传感器后验证读数（下一步）
+[x] ICM-42688-P + BMP-581 驱动写完，编译通过（588 KB，62% 余量），主机单测全绿
+[ ] 新件焊上后烧录验证读数（板子现在没插 USB，这一步还没做）
 [ ] 实走标定：站立噪声 / 5 级踏高 / 10 层漂移
-[ ] 可选改进：BLE 发射功率 +9 dBm、广播名后缀修正、ICM-42688 替换 MPU-6050、ZUPT 积分
+[ ] 可选改进：BLE 发射功率 +9 dBm、广播名后缀修正、ZUPT 积分
 ```
 
 **还没解决的问题（都不影响当前使用）**
@@ -21,30 +29,59 @@ App 爬楼页的「连接蓝牙硬件」搜到本设备后，台阶数 / 楼层 
 |---|---|---|
 | 广播名后缀是 `-2010`（实际 MAC 尾部 `b2a2`） | 只是不好看，不影响连接 | 下次刷固件时一起改（`ble_svc.c` 取地址字节的顺序） |
 | BLE 发射功率默认 0 dBm | 近距离够用；远距离或金属环境会掉 | 手机连不稳时再拉到 +9 dBm |
-| 传感器未接，日志每 3 s 报 `0x68/0x77 没有应答` | 正常现象，不影响 BLE | 焊上线就会自己认出来（每 3 s 重试 I2C，不用重烧） |
+| 传感器未接，日志每 3 s 报"还没认到传感器" | 正常现象，不影响 BLE | 焊上线就会自己认出来（每 3 s 重试 I2C，不用重烧） |
 
 ## 硬件
 
 ```
-ESP32-C3 SuperMini   SDA=GPIO4  SCL=GPIO5
-MPU-6050 (GY-521)    AD0→GND (0x68)，INT→GPIO3（当前固件未用）
-SPL06-001            SDO→GND (0x76)，CSB→3V3（I2C 模式）
+ESP32-C3 SuperMini   SDA=GPIO4  SCL=GPIO5   （两颗传感器共用一条 I2C，400 kHz）
+
+新版（默认）
+ICM-42688-P          AP_AD0→GND = 0x68（接 3V3 则 0x69，固件两个都试）；INT1→GPIO3（未用）
+BMP-581              SDO→GND  = 0x46（接 3V3 则 0x47，固件两个都试）
+
+旧版（开关置 0）
+MPU-6050 (GY-521)    AD0→GND = 0x68；INT→GPIO3（未用）
+SPL06-001            SDO→GND = 0x76（0x77）；CSB→3V3（I2C 模式）
+
 按键 GPIO10 → GND     短按清零 / 长按 1 s 气压基准复位
 LED  GPIO1            广播中 1 Hz 闪 / 已连接常亮 / 没传感器双闪 / BLE 起不来 5 Hz 快闪
 电池 ADC GPIO0        VBAT 100k/100k 分压
 别用 GPIO2/8/9（strapping）、GPIO18/19（原生 USB）、GPIO20/21（UART0 调试）
 ```
 
+**地址别记混**：ICM-42688 和 MPU-6050 都是 0x68（`WHO_AM_I` 分别 0x47 / 0x68 区分）；
+BMP-581 是 **0x46/0x47**，和 SPL06 的 0x76/0x77 完全不同。
+
 板子实测：ESP32-C3 rev v0.4，4 MB flash，Wi-Fi MAC `10:20:ba:ad:b2:a0`，BLE MAC `10:20:ba:ad:b2:a2`。
 原厂（万物互联 hub）固件整片备份在本机 `fw-backup/c3-hub-1020baadb2a0-4MB.bin`（不进仓库）。
+
+## 两颗新件的关键事实（别按旧芯片的套路写）
+
+**ICM-42688-P**：数据寄存器 0x1D 起连续 14 字节，一次读完 `TEMP[2] + ACCEL[6] + GYRO[6]`，**大端**。
+量程/速率：`GYRO_CONFIG0`(0x4F) 与 `ACCEL_CONFIG0`(0x50) 都是 `FS_SEL[7:5] + ODR[3:0]`，
+`010`=±500 dps、`001`=±8 g、ODR `1000`=100 Hz。电源模式在 `PWR_MGMT0`(0x4E)：
+`ACCEL_MODE[1:0]`、`GYRO_MODE[3:2]`，`11`=低噪声。**写完 0x4E 要等 30 ms 以上**（陀螺启动时间），
+否则头几帧是垃圾。软复位 `DEVICE_CONFIG`(0x11) bit0，等 1~3 ms。
+
+**BMP-581**：和 SPL06 最大的区别是**不用读校准系数自己算多项式**——出厂把 NVM 系数写进片内补偿，
+0x1D 起 6 字节就是补偿后的结果：温度 24 位有符号、LSB = 1/65536 °C；压力 24 位无符号、LSB = 1/64 Pa。
+所以 `bmp581.c` 比 `spl06.c` 短一个数量级，也不会出现"系数全 0 就报废"。
+配置在 `OSR_CONFIG`(0x36) 与 `ODR_CONFIG`(0x37)：`POWERMODE[1:0]` 置 1（normal）、
+`DEEP_DISABLE`(bit7) 置 1、ODR 20 Hz = `0x15 << 2`。软复位是往 `CMD`(0x7E) 写 `0xB6`，等 2 ms，
+**之后必须等 `STATUS`(0x28) bit1 NVM_RDY** 才能配置，否则写进去全无效。
 
 ## 算法（与 App 的 StairDetector 同源）
 
 - 加速度 100 Hz，`|a|` 低通估重力 → 线性分量 → 1 s 峰值做自适应阈值 → 三点局部极大判步（最小间隔 300 ms）；
-- 气压 20 Hz，SPL06 补偿读 Pa → 换相对高度（差分，不依赖绝对基准）；
+  只用模长，**与传感器安装方向无关**，换 IMU 不用改 `stair.c`；
+- 气压 20 Hz → 换相对高度（差分，不依赖绝对基准）；
 - 每一步取 `h(t+半窗) − h(t−半窗)`，半窗 = 半个步周期（0.10–0.35 s），**≥10 cm 记一级台阶**；
 - 台阶抬升之和 = 爬升；楼层 = 爬升 / 3 m；爬楼用时 = 每段第一级到最后一级之间（不含歇脚）；
 - 允许的局限：下楼不计、>10% 长坡会算成台阶、气压计差的机器偏低。
+
+分辨率够不够：16 cm 一级台阶在海平面约 1.94 Pa 压差，BMP581 一个 LSB 是 0.0156 Pa，
+单看量化就有 124 倍余量（见 `tests/host_test.c` 的交叉校验）。
 
 ## BLE 协议（改格式时 App 侧 `StairPacket.java` 必须同步）
 
@@ -70,6 +107,14 @@ idf.py build
 idf.py -p /dev/ttyACM0 flash  # 写完必须物理复位，见下
 ```
 
+### 换算逻辑的主机单测（不需要板子）
+
+```bash
+cd tests && gcc -std=c11 -Wall -Wextra -I../main host_test.c -lm -o host_test && ./host_test
+```
+
+直接 include 固件用的 `main/sensor_conv.h`，验大端拼接、24 位符号扩展、量程换算和台阶信噪比。
+
 ### 这块板子的三个坑（血泪）
 
 1. **打开 `/dev/ttyACM0` 就会把芯片踢进下载模式**：board 的 USB-JTAG 自动复位电路把
@@ -83,12 +128,16 @@ idf.py -p /dev/ttyACM0 flash  # 写完必须物理复位，见下
 ## 目录
 
 ```
-main/main.c        入口：任务编排（LED / 按键 / 传感器 / 上报）
+main/main.c        入口：任务编排（LED / 按键 / 传感器 / 上报）+ 两套传感器的开关
 main/stair.c       爬楼判定（纯 C，无 ESP 依赖，方便移植和仿真）
-main/mpu6050.c     加速度+陀螺
-main/spl06.c       气压计（按数据手册 5.7 节补偿）
+main/icm42688.c    ICM-42688-P 加速度+陀螺
+main/bmp581.c      BMP-581 气压计（片内已补偿，直接换算）
+main/sensor_conv.h 原始值→物理量的纯换算，主机单测直接 include
+main/mpu6050.c     旧件：加速度+陀螺
+main/spl06.c       旧件：气压计（按数据手册 5.7 节补偿）
 main/ble_svc.c     NimBLE GATT + 广播
-main/i2c_bus.c     I2C 新驱动封装
+main/i2c_bus.c     I2C 新驱动封装（同地址重复 open 直接复用，避免 handle 泄漏）
+tests/host_test.c  换算单测，gcc 直接编
 tools/probe_reset.py   扫 DTR/RTS 组合找正常启动（诊断用）
 tools/read_log.py      esptool 复位后读日志
 tools/watch_boot.py    拔插时自动抓日志 + 扫 BLE

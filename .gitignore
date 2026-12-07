@@ -5,3 +5,4 @@ fw-backup/
 *.bin
 *.elf
 *.map
+tests/host_test
