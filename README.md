@@ -56,7 +56,7 @@ LED  GPIO1            广播中 1 Hz 闪 / 已连接常亮 / 没传感器双闪 
 
 **地址别记混**：ICM-42688 和 MPU-6050 都是 0x68（`WHO_AM_I` 分别 0x47 / 0x68 区分）；
 BMP-581 是 **0x46/0x47**，和 SPL06 的 0x76/0x77 完全不同。接法见图纸
-`liugong-jibu/docs/爬楼传感器接线图.pdf`（Rev B，2026-12-08 换件版）。
+`liugong-jibu/docs/爬楼传感器接线图.pdf`（Rev D，2026-12-08 完整版：I2C + 电源链 + 按键/灯/分压）。
 
 板子实测：ESP32-C3 rev v0.4，4 MB flash，Wi-Fi MAC `10:20:ba:ad:b2:a0`，BLE MAC `10:20:ba:ad:b2:a2`。
 原厂（万物互联 hub）固件整片备份在本机 `fw-backup/c3-hub-1020baadb2a0-4MB.bin`（不进仓库）。
