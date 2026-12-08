@@ -37,8 +37,12 @@ App 爬楼页的「连接蓝牙硬件」搜到本设备后，台阶数 / 楼层 
 ESP32-C3 SuperMini   SDA=GPIO4  SCL=GPIO5   （两颗传感器共用一条 I2C，400 kHz）
 
 新版（默认）
-ICM-42688-P          AP_AD0→GND = 0x68（接 3V3 则 0x69，固件两个都试）；INT1→GPIO3（未用）
-BMP-581              SDO→GND  = 0x46（接 3V3 则 0x47，固件两个都试）
+ICM-42688-P 模块     VCC/GND/SCL/SDA 四根线即可；AD0→板上跳接，0x68 或 0x69（固件两个都试）；
+                     CS 板上已上拉＝I2C 模式，别动；INT1→GPIO3（未用）
+BMP-581 (SEN0667)    VCC/GND/SCL/SDA 四根线即可；**CSB、SDO 悬空**——这两个脚只在 SPI 模式有效，
+                     地址靠板上 0x47/0x46 焊盘（出厂 0x47），固件 0x47/0x46 都试；
+                     不要用 SDO 拉 GND 改地址（SDO 是 SPI 数据脚，会跟板上焊盘打架）
+                     供电只吃 3.3 V，别接 5 V
 
 旧版（开关置 0）
 MPU-6050 (GY-521)    AD0→GND = 0x68；INT→GPIO3（未用）
@@ -51,7 +55,8 @@ LED  GPIO1            广播中 1 Hz 闪 / 已连接常亮 / 没传感器双闪 
 ```
 
 **地址别记混**：ICM-42688 和 MPU-6050 都是 0x68（`WHO_AM_I` 分别 0x47 / 0x68 区分）；
-BMP-581 是 **0x46/0x47**，和 SPL06 的 0x76/0x77 完全不同。
+BMP-581 是 **0x46/0x47**，和 SPL06 的 0x76/0x77 完全不同。接法见图纸
+`liugong-jibu/docs/爬楼传感器接线图.pdf`（Rev B，2026-12-08 换件版）。
 
 板子实测：ESP32-C3 rev v0.4，4 MB flash，Wi-Fi MAC `10:20:ba:ad:b2:a0`，BLE MAC `10:20:ba:ad:b2:a2`。
 原厂（万物互联 hub）固件整片备份在本机 `fw-backup/c3-hub-1020baadb2a0-4MB.bin`（不进仓库）。
