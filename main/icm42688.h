@@ -21,6 +21,12 @@
 #define ICM42688_ADDR         0x68
 #define ICM42688_ADDR_ALT     0x69
 #define ICM42688_WHO_AM_I_VAL 0x47
+/* 同一寄存器布局的其它批次：42605(0x42) / 42686(0x44) / IIM42653(0x56)。
+ * 廉价「ICM-42688」模块实测常发 ICM-42605 的片（WHO_AM_I=0x42），寄存器
+ * 0x4E/0x4F/0x50/0x52/0x1D/0x75 与量程/ODR 编码都和 42688-P 一致，
+ * 只是 ODR 0x08 在 42605 上是 100 Hz、在 42688 上是 200 Hz（本工程按 10 ms 轮询，两者都够）。*/
+#define ICM42688_ID_IS_ICM(id) \
+    ((id) == ICM42688_WHO_AM_I_VAL || (id) == 0x42 || (id) == 0x44 || (id) == 0x56)
 
 #define ICM42688_ODR_HZ 100
 
@@ -28,10 +34,19 @@ typedef struct {
     i2c_dev_t i2c;
     bool ok;
     uint8_t whoami;
+    uint8_t acc_sel;            /* 0=±4g 1=±8g 2=±16g */
+    uint8_t gyr_sel;            /* 0=±250 1=±500 2=±1000 3=±2000 dps */
+    uint8_t odr_sel;            /* 0=50Hz 1=100Hz 2=200Hz */
+    float acc_lsb_per_g;        /* 随量程换算 */
+    float gyr_lsb_per_dps;
 } icm42688_t;
 
 /* 复位 + 配置 ±8g/±500dps/100Hz；返回 false 表示没认出来（上层会每 3 s 重试） */
 bool icm42688_init(icm42688_t *m, i2c_dev_t *dev);
+
+/* 运行期改量程/速率（acc_sel 0=4g 1=8g 2=16g；gyr_sel 0=250 1=500 2=1000 3=2000dps；
+ * odr_sel 0=50 1=100 2=200Hz）。写寄存器后回读核对，并更新换算系数。 */
+bool icm42688_configure(icm42688_t *m, uint8_t acc_sel, uint8_t gyr_sel, uint8_t odr_sel);
 
 /* 读一次：加速度 g、陀螺 °/s。返回 false 表示 I2C 失败（置 ok=false 等上层重连） */
 bool icm42688_read(icm42688_t *m, float acc[3], float gyr[3]);

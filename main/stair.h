@@ -36,6 +36,9 @@ void stair_reset(stair_t *s);
 /* 加速度采样（建议 100 Hz）。会自己判步，判定为一步时内部调用 step 处理 */
 void stair_feed_accel(stair_t *s, uint32_t ms, float ax, float ay, float az);
 
+/* 姿态投影后的竖直加速度（单位 g，含 ~1 g 重力）—— 与 stair_feed_accel 二选一喂 */
+void stair_feed_vertical(stair_t *s, uint32_t ms, float vert_g);
+
 /* 气压采样（建议 20–30 Hz），单位 Pa。内部负责补历史窗口、按步判定 */
 void stair_feed_pressure(stair_t *s, uint32_t ms, float pa);
 
@@ -44,3 +47,18 @@ void stair_clear_session(stair_t *s);
 
 /* 气压基准复位（App 命令 0x04）：下一次采样成为新的零点，不清计数 */
 void stair_rebase_baro(void);
+
+/* 运行时可调参数（id 见 stair.c 的 stair_param 表；单位是整数，带默认值和范围）：
+ *   1 台阶识别高度 cm        3..40     默认 10
+ *   2 单步最大计入抬升 cm   10..60     默认 35   （挡气压尖峰）
+ *   3 爬楼保持 ms          1000..30000 默认 6000 （最后一级后多久还算正在爬楼/同段）
+ *   4 取窗口最大半宽 ms     100..800   默认 350
+ *   5 取窗口最小半宽 ms      50..300   默认 100
+ *   6 计步阈值下限 0.01g    20..150    默认 55
+ *   7 计步动态阈值比例 %    20..100    默认 55   （thr = max(下限, 比例×近1s峰值)）
+ *   8 最小步间隔 ms         150..1500  默认 300
+ * 返回 false 表示 id 未知或超范围。 */
+bool stair_set_param(uint8_t id, uint16_t v);
+uint16_t stair_get_param(uint8_t id);
+void stair_set_min_rise(float m);      /* 等价于 id=1，单位米 */
+float stair_get_min_rise(void);

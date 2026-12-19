@@ -5,15 +5,56 @@
 
 #define PRESS_CAP        192          // 25 Hz × 7.7 s
 #define PENDING_CAP      16
-#define MIN_STEP_RISE_M  0.10f        // 一级踏步 16 cm 的六成
-#define HALF_MIN_MS      100
-#define HALF_MAX_MS      350
-#define STAIR_HOLD_MS    6000
-#define MAX_CONTRIB_M    0.35f
-#define MIN_PEAK_GAP_MS  300
-#define THR_FLOOR        0.55f        // 自适应阈值的下限（g）
-#define THR_RATIO        0.55f
 #define LIN_WIN_MS       1000
+
+/* 运行时可调参数（App → BLE 0x05 或开机从 NVS 装入） */
+static float    s_min_rise_m    = 0.10f;   // id1 台阶识别高度
+static float    s_max_contrib_m = 0.35f;   // id2 单步最大计入抬升
+static uint32_t s_stair_hold_ms = 6000;    // id3 爬楼保持时间
+static uint32_t s_half_max_ms   = 350;     // id4 取窗口最大半宽
+static uint32_t s_half_min_ms   = 100;     // id5 取窗口最小半宽
+static float    s_thr_floor     = 0.55f;   // id6 计步阈值下限 (g)
+static float    s_thr_ratio     = 0.55f;   // id7 计步动态阈值比例 (0..1)
+static uint32_t s_min_gap_ms    = 300;     // id8 最小步间隔
+
+bool stair_set_param(uint8_t id, uint16_t v)
+{
+    switch (id) {
+    case 1: if (v < 3 || v > 40) return false;   s_min_rise_m = v / 100.0f; return true;
+    case 2: if (v < 10 || v > 60) return false;  s_max_contrib_m = v / 100.0f; return true;
+    case 3: if (v < 1000 || v > 30000) return false; s_stair_hold_ms = v; return true;
+    case 4: if (v < 100 || v > 800) return false; s_half_max_ms = v; return true;
+    case 5: if (v < 50 || v > 300) return false;  s_half_min_ms = v; return true;
+    case 6: if (v < 20 || v > 150) return false;  s_thr_floor = v / 100.0f; return true;
+    case 7: if (v < 20 || v > 100) return false;  s_thr_ratio = v / 100.0f; return true;
+    case 8: if (v < 150 || v > 1500) return false; s_min_gap_ms = v; return true;
+    default: return false;
+    }
+}
+
+uint16_t stair_get_param(uint8_t id)
+{
+    switch (id) {
+    case 1: return (uint16_t)(s_min_rise_m * 100.0f + 0.5f);
+    case 2: return (uint16_t)(s_max_contrib_m * 100.0f + 0.5f);
+    case 3: return (uint16_t)s_stair_hold_ms;
+    case 4: return (uint16_t)s_half_max_ms;
+    case 5: return (uint16_t)s_half_min_ms;
+    case 6: return (uint16_t)(s_thr_floor * 100.0f + 0.5f);
+    case 7: return (uint16_t)(s_thr_ratio * 100.0f + 0.5f);
+    case 8: return (uint16_t)s_min_gap_ms;
+    default: return 0;
+    }
+}
+
+void stair_set_min_rise(float m)
+{
+    if (m < 0.03f) m = 0.03f;
+    if (m > 0.40f) m = 0.40f;
+    s_min_rise_m = m;
+}
+
+float stair_get_min_rise(void) { return s_min_rise_m; }
 
 static uint32_t s_ts[PRESS_CAP];
 static float    s_h[PRESS_CAP];
@@ -71,23 +112,23 @@ static void classify(int32_t step_ms)
     if (s_written == 0) return;
 
     uint32_t half = g_s->step_interval_ms / 2;
-    if (half < HALF_MIN_MS) half = HALF_MIN_MS;
-    if (half > HALF_MAX_MS) half = HALF_MAX_MS;
+    if (half < s_half_min_ms) half = s_half_min_ms;
+    if (half > s_half_max_ms) half = s_half_max_ms;
 
     float ha = height_at((uint32_t)(step_ms - (int32_t)half));
     float hb = height_at((uint32_t)(step_ms + (int32_t)half));
     if (isnan(ha) || isnan(hb)) return;
 
     float rise = hb - ha;
-    bool stair = rise >= MIN_STEP_RISE_M;
+    bool stair = rise >= s_min_rise_m;
 
     if (stair) {
-        if (g_s->stairs > 0 && (uint32_t)step_ms - g_s->stair_prev_ms <= STAIR_HOLD_MS) {
+        if (g_s->stairs > 0 && (uint32_t)step_ms - g_s->stair_prev_ms <= s_stair_hold_ms) {
             g_s->stair_ms += (uint32_t)step_ms - g_s->stair_prev_ms;
         }
         g_s->stair_prev_ms = (uint32_t)step_ms;
         g_s->stairs++;
-        g_s->climb_m += (rise > MAX_CONTRIB_M ? MAX_CONTRIB_M : rise);
+        g_s->climb_m += (rise > s_max_contrib_m ? s_max_contrib_m : rise);
         g_s->in_stair = true;
     }
 
@@ -103,8 +144,8 @@ static void drain_pending(uint32_t now_ms)
 {
     if (s_pend_n == 0) return;
     uint32_t half = g_s->step_interval_ms / 2;
-    if (half < HALF_MIN_MS) half = HALF_MIN_MS;
-    if (half > HALF_MAX_MS) half = HALF_MAX_MS;
+    if (half < s_half_min_ms) half = s_half_min_ms;
+    if (half > s_half_max_ms) half = s_half_max_ms;
     uint32_t need = half + 60;
 
     while (s_pend_n > 0 && (uint32_t)(now_ms - (uint32_t)s_pend[0]) >= need) {
@@ -130,32 +171,32 @@ void stair_feed_pressure(stair_t *s, uint32_t ms, float pa)
     s_written++;
     s->baro_ok = true;
 
-    if (s->stairs > 0 && ms - s->stair_prev_ms > STAIR_HOLD_MS) s->in_stair = false;
+    if (s->stairs > 0 && ms - s->stair_prev_ms > s_stair_hold_ms) s->in_stair = false;
     drain_pending(ms);
 }
 
 /* ---------- 加速度与步检测 ---------- */
 
-void stair_feed_accel(stair_t *s, uint32_t ms, float ax, float ay, float az)
+/* 共用的步检测核心：raw = 加速度信号（|a| 模长，或姿态投影后的竖直分量，单位 g） */
+static void feed_signal(stair_t *s, uint32_t ms, float raw)
 {
     g_s = s;
-    float mag = sqrtf(ax * ax + ay * ay + az * az);
-    if (!s->grav_init) { s->grav_lp = mag; s->grav_init = true; }
-    s->grav_lp = 0.9f * s->grav_lp + 0.1f * mag;      // 重力（|a| 的慢分量）
-    float lin = mag - s->grav_lp;
+    if (!s->grav_init) { s->grav_lp = raw; s->grav_init = true; }
+    s->grav_lp = 0.9f * s->grav_lp + 0.1f * raw;      // 重力（信号的慢分量）
+    float lin = raw - s->grav_lp;
 
     /* 1 s 内的峰值，用来做自适应阈值：轻走重走都不用调参 */
     if (lin > s->lin_max || ms - s->lin_max_ms > LIN_WIN_MS) {
         s->lin_max = lin;
         s->lin_max_ms = ms;
     }
-    float thr = THR_RATIO * s->lin_max;
-    if (thr < THR_FLOOR) thr = THR_FLOOR;
+    float thr = s_thr_ratio * s->lin_max;
+    if (thr < s_thr_floor) thr = s_thr_floor;
 
     /* 三点局部极大 + 最小步间隔 */
     bool peak = s->lin_prev1 > s->lin_prev2 && s->lin_prev1 >= lin
                 && s->lin_prev1 > thr
-                && (s->last_peak_ms == 0 || ms - s->last_peak_ms >= MIN_PEAK_GAP_MS);
+                && (s->last_peak_ms == 0 || ms - s->last_peak_ms >= s_min_gap_ms);
     s->lin_prev2 = s->lin_prev1;
     s->lin_prev1 = lin;
     if (!peak) return;
@@ -174,4 +215,15 @@ void stair_feed_accel(stair_t *s, uint32_t ms, float ax, float ay, float az)
         uint32_t cad = (uint32_t)s->stairs * 60000U / s->stair_ms;
         s->cadence = cad > 255 ? 255 : (uint8_t)cad;
     }
+}
+
+void stair_feed_accel(stair_t *s, uint32_t ms, float ax, float ay, float az)
+{
+    feed_signal(s, ms, sqrtf(ax * ax + ay * ay + az * az));
+}
+
+/* 姿态投影后的竖直加速度（单位 g，含 ~1 g 重力）：与安装方向无关的步检测输入 */
+void stair_feed_vertical(stair_t *s, uint32_t ms, float vert_g)
+{
+    feed_signal(s, ms, vert_g);
 }

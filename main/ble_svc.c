@@ -45,8 +45,8 @@ static int gatt_access(uint16_t conn, uint16_t attr,
         if (len > sizeof(buf)) len = sizeof(buf);
         if (ble_hs_mbuf_to_flat(ctxt->om, buf, len, &out) != 0) return BLE_ATT_ERR_UNLIKELY;
         if (out >= 1) {
-            ESP_LOGI(TAG, "命令 0x%02x", buf[0]);
-            if (s_on_cmd) s_on_cmd(buf[0]);
+            ESP_LOGI(TAG, "命令 0x%02x len=%u", buf[0], (unsigned)out);
+            if (s_on_cmd) s_on_cmd(buf, out);
         }
         return 0;
     }

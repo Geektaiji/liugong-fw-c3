@@ -6,3 +6,5 @@ fw-backup/
 *.elf
 *.map
 tests/host_test
+build-*/
+build.v61-bak/

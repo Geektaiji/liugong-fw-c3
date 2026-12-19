@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.c" "i2c_bus.c" "icm42688.c" "bmp581.c" "mpu6050.c" "spl06.c" "stair.c" "ble_svc.c"
+    SRCS "main.c" "i2c_bus.c" "icm42688.c" "bmp581.c" "mpu6050.c" "spl06.c" "stair.c" "attitude.c" "ble_svc.c"
     INCLUDE_DIRS "."
     REQUIRES driver nvs_flash bt esp_adc
 )
@@ -12,4 +12,12 @@ if(DEFINED USE_ICM42688)
 endif()
 if(DEFINED USE_BMP581)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE "USE_BMP581=${USE_BMP581}")
+endif()
+
+# VOFA+ 数据固件：idf.py -B build-vofa -DVOFA_OUTPUT=1 build
+if(DEFINED VOFA_OUTPUT)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE "VOFA_OUTPUT=${VOFA_OUTPUT}")
+endif()
+if(VOFA_KALMAN)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE VOFA_KALMAN=1)
 endif()

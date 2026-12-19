@@ -9,7 +9,7 @@
  *
  * 干什么：
  *   - 100 Hz 读 IMU 的加速度，用自适应峰值判定"迈了一步"（只用 |a| 模长，与安装方向无关）；
- *   - 20 Hz 读气压（Pa），取每一步前后 ±半步周期的高度差，≥10 cm 记一级台阶；
+ *   - 20 Hz 读气压（Pa），取每一步前后 ±半步周期的高度差，≥ 阈值（默认 10 cm，App 可调）记一级台阶；
  *   - 台阶/楼层/爬楼用时/级每分/电量 打成 20 字节包，BLE notify 每秒一包给手机 App；
  *   - 按键（GPIO10）短按清零本次计数，长按 1 s 气压基准复位；LED（GPIO1）显示状态。
  *
@@ -23,14 +23,17 @@
 #include "driver/gpio.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 
 #include "ble_svc.h"
 #include "i2c_bus.h"
 #include "stair.h"
+#include "attitude.h"
 
 /* ---------------- 传感器选择 ---------------- */
 /* 默认走新件；要编旧件（MPU-6050 + SPL06）用
@@ -41,24 +44,38 @@
 #ifndef USE_BMP581
 #define USE_BMP581 1
 #endif
-
-#if USE_ICM42688
-#include "icm42688.h"
-typedef icm42688_t imu_t;
-#define IMU_NAME       "ICM-42688-P"
-#define IMU_ADDR_MAIN  ICM42688_ADDR
-#define IMU_ADDR_ALT   ICM42688_ADDR_ALT
-#define imu_init(p, d) icm42688_init((p), (d))
-#define imu_read(p, a, g) icm42688_read((p), (a), (g))
-#else
-#include "mpu6050.h"
-typedef mpu_t imu_t;
-#define IMU_NAME       "MPU-6050"
-#define IMU_ADDR_MAIN  MPU_ADDR
-#define IMU_ADDR_ALT   MPU_ADDR
-#define imu_init(p, d) mpu_init((p), (d))
-#define imu_read(p, a, g) mpu_read((p), (a), (g))
+/* VOFA+ 实时数据固件：只看波形，不开日志。编法见 main/CMakeLists.txt，输出 FireWater 文本帧：
+ *   ax,ay,az,gx,gy,gz,|a|,roll,pitch\n   （单位 g / °/s / g / ° / °，约 100 Hz） */
+#ifndef VOFA_OUTPUT
+#define VOFA_OUTPUT 0
 #endif
+#ifndef VOFA_KALMAN
+#define VOFA_KALMAN 0
+#endif
+#if VOFA_OUTPUT && VOFA_KALMAN
+#include "vofa_kalman.h"
+#endif
+
+/* IMU 运行期自动认件：0x68 读 WHO_AM_I（两颗都在寄存器 0x75）：
+ *   0x47 / 0x42 / 0x44 / 0x56 → ICM-42688-P / ICM-42605 / ICM-42686-P / IIM-42653（寄存器布局相同）
+ *   0x68 / 0x70 / 0x71 → MPU 系列（6050 / 6500 / 9250）
+ * 换传感器不用改 -DUSE_ICM42688 重新编译，直接跑。 */
+#include "icm42688.h"
+#include "mpu6050.h"
+
+typedef struct {
+    icm42688_t icm;
+    mpu_t mpu;
+    bool ok;
+    uint8_t kind;        /* 0=没认到 1=ICM-42688-P 2=MPU 3=ICM-42605 */
+    uint8_t whoami;
+} imu_t;
+
+#define IMU_NAME       (g_imu.kind == 1 ? "ICM-42688-P" : \
+                        (g_imu.kind == 2 ? "MPU-6050" : \
+                        (g_imu.kind == 3 ? "ICM-42605" : "IMU")))
+#define IMU_ADDR_MAIN  0x68
+#define IMU_ADDR_ALT   0x69
 
 #if USE_BMP581
 #include "bmp581.h"
@@ -87,6 +104,10 @@ static const char *TAG = "step";
 #define PIN_VBAT 0
 #define I2C_HZ 400000
 
+/* 上电预检结果：内部下拉/上拉时的电平，-1 表示还没测；g_pf_short=1 表示 SDA/SCL 短接 */
+static int g_pf_pd[2] = {-1, -1}, g_pf_pu[2] = {-1, -1}, g_pf_short = -1;
+static int g_bb_ack[2] = {-1, -1};   /* 位操作探测 0x68/0x69 的 ACK：1=有 0=无 -1=没测 */
+
 #define FLAG_IN_STAIR 0x01
 #define FLAG_BARO_OK 0x02
 #define FLAG_CHARGING 0x04
@@ -96,6 +117,39 @@ static const char *TAG = "step";
 static stair_t g_stair;
 static imu_t g_imu;
 static baro_t g_baro;
+static attitude_t g_att;
+
+/* 参数 id9~14（存在 NVS "stair" 里，和 stair.c 的 id1~8 同一套表） */
+static bool g_att_step = true;         /* id9  姿态投影计步 0/1 */
+static float g_att_kp = 1.0f;          /* id10 姿态校正增益 (1/s) */
+static bool g_att_bias_auto = true;    /* id11 陀螺零偏自动标定 0/1 */
+static uint8_t g_imu_acc_sel = 1;      /* id12 0=±4g 1=±8g 2=±16g */
+static uint8_t g_imu_gyr_sel = 1;      /* id13 0=±250 1=±500 2=±1000 3=±2000 dps */
+static uint8_t g_imu_odr_sel = 1;      /* id14 0=50 1=100 2=200 Hz */
+
+static bool imu_apply_cfg(void)
+{
+#if USE_ICM42688
+    if (!g_imu.ok || g_imu.kind == 0 || g_imu.kind == 2) return true;   /* 还没认到 / MPU 不用这套 */
+    return icm42688_configure(&g_imu.icm, g_imu_acc_sel, g_imu_gyr_sel, g_imu_odr_sel);
+#else
+    return true;
+#endif
+}
+
+static bool apply_stair_param(uint8_t id, uint16_t v)
+{
+    if (id <= 8) return stair_set_param(id, v);
+    switch (id) {
+    case 9:  g_att_step = v != 0; return true;
+    case 10: g_att_kp = v / 100.0f; return true;
+    case 11: g_att_bias_auto = v != 0; return true;
+    case 12: g_imu_acc_sel = (uint8_t)v; return imu_apply_cfg();
+    case 13: g_imu_gyr_sel = (uint8_t)v; return imu_apply_cfg();
+    case 14: g_imu_odr_sel = (uint8_t)v; return imu_apply_cfg();
+    default: return false;
+    }
+}
 static i2c_dev_t g_imu_dev, g_baro_dev;
 static adc_oneshot_unit_handle_t g_adc;
 static volatile uint8_t g_batt = 100;
@@ -105,19 +159,48 @@ static volatile bool g_ble_ok;
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
 /* 传感器探测：先试主地址，不通再试备用地址。焊好线不用重烧固件，3 s 后自己认出来 */
+static bool imu_read_any(imu_t *m, float a[3], float g[3])
+{
+    bool r = (m->kind == 1 || m->kind == 3) ? icm42688_read(&m->icm, a, g)
+                                            : mpu_read(&m->mpu, a, g);
+    m->ok = r;
+    return r;
+}
+
 static bool imu_probe(void)
 {
-    if (i2c_dev_open(&g_imu_dev, IMU_ADDR_MAIN, I2C_HZ) == ESP_OK &&
-        imu_init(&g_imu, &g_imu_dev)) {
-        return true;
+    g_imu.ok = false;
+    g_imu.kind = 0;
+    if (i2c_dev_open(&g_imu_dev, 0x68, I2C_HZ) != ESP_OK) return false;
+    if (!i2c_ping(&g_imu_dev)) {
+        ESP_LOGW(TAG, "IMU 0x68 没有应答（接线或供电？）");
+        return false;
     }
-#if (IMU_ADDR_ALT != IMU_ADDR_MAIN)
-    if (i2c_dev_open(&g_imu_dev, IMU_ADDR_ALT, I2C_HZ) == ESP_OK &&
-        imu_init(&g_imu, &g_imu_dev)) {
-        ESP_LOGW(TAG, "%s 应答在备用地址 0x%02x", IMU_NAME, IMU_ADDR_ALT);
-        return true;
+    uint8_t id = 0;
+    if (i2c_rd(&g_imu_dev, 0x75, &id, 1) != ESP_OK) {
+        ESP_LOGW(TAG, "IMU 读 WHO_AM_I 失败");
+        return false;
     }
-#endif
+    ESP_LOGI(TAG, "IMU 0x68 WHO_AM_I=0x%02x", id);
+    g_imu.whoami = id;
+    if (ICM42688_ID_IS_ICM(id)) {
+        g_imu.kind = (id == 0x42) ? 3 : 1;
+        if (icm42688_init(&g_imu.icm, &g_imu_dev)) {
+            g_imu.ok = true;
+            ESP_LOGI(TAG, "IMU ok: %s WHO_AM_I=0x%02x", IMU_NAME, id);
+            return true;
+        }
+    } else if (id == 0x68 || id == 0x70 || id == 0x71) {
+        g_imu.kind = 2;
+        if (mpu_init(&g_imu.mpu, &g_imu_dev)) {
+            g_imu.ok = true;
+            ESP_LOGI(TAG, "IMU ok: MPU-6050 WHO_AM_I=0x%02x", id);
+            return true;
+        }
+    } else {
+        ESP_LOGW(TAG, "0x68 上的 WHO_AM_I=0x%02x 不认识", id);
+    }
+    g_imu.kind = 0;
     return false;
 }
 
@@ -224,7 +307,7 @@ static void sensor_task(void *arg)
         /* 没找到的传感器每 3 s 重试一次：焊好线不用重新烧固件 */
         if ((!g_imu.ok || !g_baro.ok) && t - last_retry > 3000) {
             last_retry = t;
-            if (!g_imu.ok) imu_probe();
+            if (!g_imu.ok && imu_probe()) imu_apply_cfg();
             if (!g_baro.ok) baro_probe();
             if (!scanned && (g_imu.ok || g_baro.ok)) {
                 scanned = true;
@@ -235,14 +318,71 @@ static void sensor_task(void *arg)
             if (!g_imu.ok && !g_baro.ok) {
                 ESP_LOGW(TAG, "还没认到传感器（IMU %s 0x%02x / 气压 %s 0x%02x）",
                          IMU_NAME, IMU_ADDR_MAIN, BARO_NAME, BARO_ADDR_MAIN);
+                /* 两颗都没有时每 ~15 s 扫一次全总线并打印空闲电平，用来区分
+                 * 「地址不对」和「SDA/SCL 接反 / 没供电 / 没上拉」 */
+                static int diag_tick;
+                if (++diag_tick % 5 == 1) {
+                    uint8_t found[8];
+                    int n = i2c_scan(found, 8);
+                    if (n == 0) ESP_LOGW(TAG, "I2C 扫描 0x08~0x77 一个设备都没有");
+                    for (int i = 0; i < n; i++) ESP_LOGI(TAG, "I2C 上有设备 0x%02x", found[i]);
+                    ESP_LOGW(TAG, "总线空闲电平 SDA=%d SCL=%d（正常都应为 1）| 预检 SDA pd=%d pu=%d  SCL pd=%d pu=%d  互短=%d | 位操作 ACK 68=%d 69=%d",
+                             gpio_get_level(PIN_SDA), gpio_get_level(PIN_SCL),
+                             g_pf_pd[0], g_pf_pu[0], g_pf_pd[1], g_pf_pu[1], g_pf_short,
+                             g_bb_ack[0], g_bb_ack[1]);
+                }
             }
         }
 
         /* 加速度 100 Hz */
         if (g_imu.ok) {
             float a[3], g[3];
-            if (imu_read(&g_imu, a, g)) {
-                stair_feed_accel(&g_stair, t, a[0], a[1], a[2]);
+            if (imu_read_any(&g_imu, a, g)) {
+                attitude_update(&g_att, t, a, g, g_att_kp, g_att_bias_auto);
+                if (g_att_step && g_att.init) {
+                    /* 陀螺姿态把加速度投影到竖直方向：抗手里横向晃动/摆臂误计步 */
+                    stair_feed_vertical(&g_stair, t, attitude_vertical_g(&g_att, a));
+                } else {
+                    stair_feed_accel(&g_stair, t, a[0], a[1], a[2]);
+                }
+#if VOFA_OUTPUT
+                /* VOFA+ FireWater 文本帧：逗号分隔、\n 结尾，一行 9 通道 */
+                float vroll = atan2f(a[1], a[2]) * 57.29578f;
+                float vpitch = atan2f(-a[0], sqrtf(a[1] * a[1] + a[2] * a[2])) * 57.29578f;
+#if VOFA_KALMAN
+                static vofa_kalman_t kf;
+                static int64_t prev_us;
+                const int64_t us = esp_timer_get_time();
+                const float dt = prev_us ? (float)(us - prev_us) * 1e-6f : .01f;
+                prev_us = us;
+                const bool ready = vofa_kalman_step(&kf, a, g, dt);
+                printf("%.3f,%.3f,%.3f,%.2f,%.2f,%.2f,%.3f,%.1f,%.1f,%.3f,%.3f,%.3f,%.3f,%d\n",
+                       (double)a[0], (double)a[1], (double)a[2],
+                       (double)g[0], (double)g[1], (double)g[2],
+                       (double)sqrtf(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]),
+                       (double)vroll, (double)vpitch,
+                       (double)kf.rate[0], (double)kf.rate[1], (double)kf.rate[2],
+                       (double)kf.yaw, ready ? 1 : 0);
+#else
+                printf("%.3f,%.3f,%.3f,%.2f,%.2f,%.2f,%.3f,%.1f,%.1f\n",
+                       (double)a[0], (double)a[1], (double)a[2],
+                       (double)g[0], (double)g[1], (double)g[2],
+                       (double)sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]),
+                       (double)vroll, (double)vpitch);
+#endif
+#else
+                /* 串口输出姿态角（由加速度算 roll/pitch）和角速度（°/s），5 Hz。
+                 * 纯 ASCII，免得串口工具编码不对变乱码。 */
+                static uint32_t last_att;
+                if (t - last_att >= 200) {
+                    last_att = t;
+                    float roll = atan2f(a[1], a[2]) * 57.29578f;
+                    float pitch = atan2f(-a[0], sqrtf(a[1] * a[1] + a[2] * a[2])) * 57.29578f;
+                    ESP_LOGI("att", "roll=%6.1f pitch=%6.1f | gyro x=%7.1f y=%7.1f z=%7.1f deg/s | |a|=%.2f g",
+                             (double)roll, (double)pitch, (double)g[0], (double)g[1], (double)g[2],
+                             (double)sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]));
+                }
+#endif
             }
         }
 
@@ -252,14 +392,32 @@ static void sensor_task(void *arg)
             tick = 0;
             if (g_baro.ok && baro_read(&g_baro)) {
                 stair_feed_pressure(&g_stair, t, g_baro.last_pa);
+                /* 串口 1 Hz 输出气压/温度（纯 ASCII），顺带这一秒内的起伏统计 */
+                static uint32_t last_baro_log;
+                /* 用 double 累加：P≈102000，float 的 x² 会把方差吃光（有效位不够） */
+                static double bmin, bmax, bsum, bsum2;
+                static int bn;
+                double bp = (double)g_baro.last_pa;
+                if (bn == 0 || bp < bmin) bmin = bp;
+                if (bn == 0 || bp > bmax) bmax = bp;
+                bsum += bp; bsum2 += bp * bp; bn++;
+                if (t - last_baro_log >= 1000) {
+                    last_baro_log = t;
+                    double avg = bsum / bn;
+                    double var = bsum2 / bn - avg * avg;
+                    ESP_LOGI("baro", "P=%.2f Pa  T=%.2f C  min/max=%.2f/%.2f  std=%.3f Pa  n=%d",
+                             bp, (double)g_baro.last_tc, bmin, bmax,
+                             var > 0 ? sqrt(var) : 0.0, bn);
+                    bn = 0; bsum = bsum2 = 0;
+                }
             }
         }
 
         if (t - last_log > 5000) {
             last_log = t;
-            ESP_LOGI(TAG, "步 %lu 台阶 %u 抬升 %.2f m 爬楼 %.1f s 级/分 %u 可信度 %u 气压 %.1f Pa/%.1f℃ 电池 %u%%%s%s",
+            ESP_LOGI(TAG, "步 %lu 台阶 %u 抬升 %.2f m 爬楼 %.1f s 级/分 %u 可信度 %u 阈值 %.0fcm 气压 %.1f Pa/%.1f℃ 电池 %u%%%s%s",
                      (unsigned long)g_stair.steps, g_stair.stairs, (double)g_stair.climb_m,
-                     g_stair.stair_ms / 1000.0, g_stair.cadence, g_stair.conf,
+                     g_stair.stair_ms / 1000.0, g_stair.cadence, g_stair.conf, (double)(stair_get_min_rise() * 100.0f),
                      (double)g_baro.last_pa, (double)g_baro.last_tc, g_batt,
                      g_imu.ok ? "" : " | 无IMU", g_baro.ok ? "" : " | 无气压");
         }
@@ -302,6 +460,14 @@ static void build_packet(uint8_t *b)
     if (!g_baro.ok) flags |= FLAG_NO_BARO;
     b[13] = flags;
     b[14] = g_seq++;
+    /* [15..16] 气压 Pa/2（u16，0=无效）  [17..18] 温度 ℃×100（i16）——旧 App 当预留字节忽略 */
+    if (g_baro.ok && g_baro.last_pa > 30000.0f && g_baro.last_pa < 120000.0f) {
+        uint32_t ph = (uint32_t)(g_baro.last_pa * 0.5f + 0.5f);
+        put16(b, 15, ph > 65535 ? 65535 : (uint16_t)ph);
+        float tc = g_baro.last_tc * 100.0f;
+        int16_t t100 = (int16_t)(tc >= 0 ? tc + 0.5f : tc - 0.5f);
+        put16(b, 17, (uint16_t)t100);
+    }
     b[19] = 0xA5;
 }
 
@@ -317,19 +483,217 @@ static void report_task(void *arg)
     }
 }
 
-static void on_cmd(uint8_t cmd)
+/* 爬楼/计步参数表：App 通过 RX 0x05 <id> <lo> <hi> 改，存 NVS 掉电保留。
+ * 默认值与范围与 main/stair.c 的 stair_set_param 一致。 */
+typedef struct {
+    uint8_t id;
+    uint16_t def, lo, hi;
+    const char *name;
+} stair_param_def_t;
+
+static const stair_param_def_t k_stair_params[] = {
+    {1,   10,   3,     40,    "台阶识别高度cm"},
+    {2,   35,   10,    60,    "单步最大计入cm"},
+    {3,   6000, 1000,  30000, "爬楼保持ms"},
+    {4,   350,  100,   800,   "窗口最大半宽ms"},
+    {5,   100,  50,    300,   "窗口最小半宽ms"},
+    {6,   55,   20,    150,   "计步阈值下限0.01g"},
+    {7,   55,   20,    100,   "计步比例%"},
+    {8,   300,  150,   1500,  "最小步间隔ms"},
+    {9,   1,    0,     1,     "姿态投影计步0/1"},
+    {10,  100,  10,    500,   "姿态校正增益0.01/s"},
+    {11,  1,    0,     1,     "陀螺零偏标定0/1"},
+    {12,  1,    0,     2,     "加速度量程0:4g1:8g2:16g"},
+    {13,  1,    0,     3,     "陀螺量程0:2501:5002:10003:2000"},
+    {14,  1,    0,     2,     "ODR0:50 1:100 2:200Hz"},
+};
+#define N_STAIR_PARAMS (sizeof(k_stair_params) / sizeof(k_stair_params[0]))
+
+static const stair_param_def_t *stair_param_def(uint8_t id)
 {
+    for (size_t i = 0; i < N_STAIR_PARAMS; i++)
+        if (k_stair_params[i].id == id) return &k_stair_params[i];
+    return NULL;
+}
+
+static void stair_param_save(uint8_t id, uint16_t v)
+{
+    char key[8];
+    snprintf(key, sizeof(key), "p%u", (unsigned)id);
+    nvs_handle_t h;
+    if (nvs_open("stair", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u16(h, key, v);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+static void stair_params_load(void)
+{
+    nvs_handle_t h;
+    bool opened = nvs_open("stair", NVS_READONLY, &h) == ESP_OK;
+    for (size_t i = 0; i < N_STAIR_PARAMS; i++) {
+        const stair_param_def_t *d = &k_stair_params[i];
+        uint16_t v = d->def;
+        char key[8];
+        snprintf(key, sizeof(key), "p%u", (unsigned)d->id);
+        if (opened) {
+            uint16_t stored = 0;
+            if (nvs_get_u16(h, key, &stored) == ESP_OK && stored >= d->lo && stored <= d->hi) v = stored;
+        }
+        if (!apply_stair_param(d->id, v))
+            ESP_LOGW(TAG, "参数 %u=%u 无效，用默认 %u", (unsigned)d->id, (unsigned)v, (unsigned)d->def);
+    }
+    if (opened) nvs_close(h);
+    ESP_LOGI(TAG, "参数：识别高度%ucm 单步上限%ucm 保持%ums 半窗%u~%ums 计步下限0.%02ug 比例%u%% 步间隔%ums",
+             stair_get_param(1), stair_get_param(2), stair_get_param(3),
+             stair_get_param(5), stair_get_param(4),
+             stair_get_param(6), stair_get_param(7), stair_get_param(8));
+    ESP_LOGI(TAG, "参数：姿态投影%d 校正增益%.2f/s 零偏标定%d IMU量程 sel=%u/%u ODRsel=%u",
+             g_att_step ? 1 : 0, (double)g_att_kp, g_att_bias_auto ? 1 : 0,
+             g_imu_acc_sel, g_imu_gyr_sel, g_imu_odr_sel);
+}
+
+static void on_cmd(const uint8_t *data, size_t len)
+{
+    uint8_t cmd = data[0];
     if (cmd == 0x02) {
         stair_clear_session(&g_stair);
         ESP_LOGI(TAG, "命令：清零");
     } else if (cmd == 0x04) {
         stair_rebase_baro();
         ESP_LOGI(TAG, "命令：气压基准复位");
+    } else if (cmd == 0x05 && len >= 4) {
+        uint8_t id = data[1];
+        uint16_t v = (uint16_t)data[2] | ((uint16_t)data[3] << 8);
+        const stair_param_def_t *d = stair_param_def(id);
+        if (!d) {
+            ESP_LOGW(TAG, "命令：未知参数 id=%u", (unsigned)id);
+            return;
+        }
+        if (v < d->lo || v > d->hi || !apply_stair_param(id, v)) {
+            ESP_LOGW(TAG, "命令：%s=%u 超出 %u~%u，忽略", d->name, (unsigned)v, (unsigned)d->lo, (unsigned)d->hi);
+            return;
+        }
+        stair_param_save(id, v);
+        ESP_LOGI(TAG, "命令：%s = %u", d->name, (unsigned)v);
     }
+}
+
+/* 上电预检：在 I2C 接管引脚之前，先用内部下拉/内部上拉各读一次 SDA/SCL。
+ * 模块板载 4.7k~10k 上拉到自身 3V3，内部下拉(≈45k)压不住它 → 读到 1；
+ * 线断开/没供电/没上拉时内部下拉会把脚拉到 0 → 读到 0。这样不开万用表
+ * 就能区分「总线没接上」和「地址不对」。 */
+static void bus_preflight(void)
+{
+    const int pins[2] = {PIN_SDA, PIN_SCL};
+    const char *nm[2] = {"SDA", "SCL"};
+    for (int i = 0; i < 2; i++) {
+        gpio_config_t c = {
+            .pin_bit_mask = 1ULL << pins[i],
+            .mode = GPIO_MODE_INPUT,
+            .pull_down_en = GPIO_PULLDOWN_ENABLE,
+            .pull_up_en = GPIO_PULLUP_DISABLE,
+        };
+        gpio_config(&c);
+        vTaskDelay(pdMS_TO_TICKS(5));
+        int pd = gpio_get_level(pins[i]);
+        c.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        c.pull_up_en = GPIO_PULLUP_ENABLE;
+        gpio_config(&c);
+        vTaskDelay(pdMS_TO_TICKS(5));
+        int pu = gpio_get_level(pins[i]);
+        g_pf_pd[i] = pd;
+        g_pf_pu[i] = pu;
+        if (pd == 1 && pu == 1) {
+            ESP_LOGI(TAG, "预检 %s(GPIO%d): 外上拉存在，线通到模块", nm[i], pins[i]);
+        } else if (pd == 0 && pu == 1) {
+            ESP_LOGW(TAG, "预检 %s(GPIO%d): 无外上拉——线没接上/模块没供电/该脚不是 %s", nm[i], pins[i], nm[i]);
+        } else if (pd == 0 && pu == 0) {
+            ESP_LOGE(TAG, "预检 %s(GPIO%d): 被拉死在 0V——对地短路或接到了 GND", nm[i], pins[i]);
+        } else {
+            ESP_LOGE(TAG, "预检 %s(GPIO%d): 常高——可能短到 3V3", nm[i], pins[i]);
+        }
+    }
+    /* 互短检查：开漏拉低 SDA，看 SCL 是否被一起拉低 */
+    gpio_config_t co = {
+        .pin_bit_mask = 1ULL << PIN_SDA,
+        .mode = GPIO_MODE_OUTPUT_OD,
+    };
+    gpio_config(&co);
+    gpio_set_level(PIN_SDA, 0);
+    vTaskDelay(pdMS_TO_TICKS(5));
+    g_pf_short = (gpio_get_level(PIN_SCL) == 0);
+    gpio_set_level(PIN_SDA, 1);
+    vTaskDelay(pdMS_TO_TICKS(5));
+    if (g_pf_short) ESP_LOGE(TAG, "预检：SDA 拉低时 SCL 也变低——SDA/SCL 短路在一起了");
+
+    /* 位操作（bit-bang）探测 0x68 / 0x69：不经 ESP 的 I2C 外设，排除驱动问题。
+     * 开漏输出 1=释放（靠外部上拉），0=拉低；约 100 kHz。 */
+    /* 必须 INPUT_OUTPUT_OD：纯 OUTPUT_OD 下输入缓冲关掉，gpio_get_level 恒读 0，
+     * 会把「无应答」误读成「有 ACK」（这坑实际踩过）。 */
+    gpio_config_t cb = {
+        .pin_bit_mask = (1ULL << PIN_SDA) | (1ULL << PIN_SCL),
+        .mode = GPIO_MODE_INPUT_OUTPUT_OD,
+    };
+    gpio_config(&cb);
+    gpio_set_level(PIN_SDA, 1);
+    gpio_set_level(PIN_SCL, 1);
+    esp_rom_delay_us(20);
+    int idle_ok = (gpio_get_level(PIN_SDA) == 1 && gpio_get_level(PIN_SCL) == 1);
+    ESP_LOGW(TAG, "位操作前空闲电平检查：SDA=%d SCL=%d（应 1/1）",
+             gpio_get_level(PIN_SDA), gpio_get_level(PIN_SCL));
+    (void)idle_ok;
+    for (int k = 0; k < 2; k++) {
+        uint8_t addr = (k == 0) ? 0x68 : 0x69;
+        /* START */
+        gpio_set_level(PIN_SDA, 0);
+        esp_rom_delay_us(10);
+        gpio_set_level(PIN_SCL, 0);
+        esp_rom_delay_us(10);
+        uint8_t byte = (uint8_t)(addr << 1);     /* 写 */
+        for (int b = 7; b >= 0; b--) {
+            gpio_set_level(PIN_SDA, (byte >> b) & 1);
+            esp_rom_delay_us(5);
+            gpio_set_level(PIN_SCL, 1);
+            esp_rom_delay_us(10);
+            gpio_set_level(PIN_SCL, 0);
+            esp_rom_delay_us(5);
+        }
+        /* 第 9 个时钟：释放 SDA 读 ACK（0=应答） */
+        gpio_set_level(PIN_SDA, 1);
+        esp_rom_delay_us(5);
+        gpio_set_level(PIN_SCL, 1);
+        esp_rom_delay_us(5);
+        int ack = (gpio_get_level(PIN_SDA) == 0);
+        esp_rom_delay_us(5);
+        gpio_set_level(PIN_SCL, 0);
+        /* STOP */
+        gpio_set_level(PIN_SDA, 0);
+        esp_rom_delay_us(5);
+        gpio_set_level(PIN_SCL, 1);
+        esp_rom_delay_us(10);
+        gpio_set_level(PIN_SDA, 1);
+        esp_rom_delay_us(20);
+        g_bb_ack[k] = ack;
+        ESP_LOGW(TAG, "位操作探测 0x%02x：%s", addr, ack ? "有 ACK" : "无 ACK");
+    }
+    /* 恢复成输入，交给 I2C 驱动重新配置 */
+    gpio_config_t ci = {
+        .pin_bit_mask = (1ULL << PIN_SDA) | (1ULL << PIN_SCL),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+    };
+    gpio_config(&ci);
 }
 
 void app_main(void)
 {
+#if VOFA_OUTPUT
+    /* VOFA+ 固件：串口只留 FireWater 数据帧，日志全关（启动期 ROM/boot 输出仍会有几行） */
+    esp_log_level_set("*", ESP_LOG_NONE);
+    setvbuf(stdout, NULL, _IONBF, 0);
+#endif
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         nvs_flash_erase();
@@ -337,9 +701,12 @@ void app_main(void)
     }
 
     stair_reset(&g_stair);
+    stair_params_load();
 
+    bus_preflight();
     ESP_ERROR_CHECK(i2c_bus_init(PIN_SDA, PIN_SCL, I2C_HZ));
     imu_probe();
+    imu_apply_cfg();
     baro_probe();
 
     adc_oneshot_unit_init_cfg_t u = {.unit_id = ADC_UNIT_1};
@@ -358,6 +725,6 @@ void app_main(void)
     g_ble_ok = ble_start(on_cmd);
     if (!g_ble_ok) ESP_LOGE(TAG, "BLE 启动失败（LED 会 5 Hz 快闪）");
     ESP_LOGI(TAG, "启动完成：%s(0x%02x) + %s(0x%02x)，SDA=%d SCL=%d，广播名 %s",
-             IMU_NAME, IMU_ADDR_MAIN, BARO_NAME, BARO_ADDR_MAIN, PIN_SDA, PIN_SCL,
+             IMU_NAME, g_imu_dev.addr, BARO_NAME, g_baro_dev.addr, PIN_SDA, PIN_SCL,
              ble_dev_name());
 }
