@@ -28,11 +28,18 @@
 #define ICM42688_ID_IS_ICM(id) \
     ((id) == ICM42688_WHO_AM_I_VAL || (id) == 0x42 || (id) == 0x44 || (id) == 0x56)
 
+/* ICM-42670-P（WHO_AM_I=0x67）寄存器地址与 42688 系列不同（PWR_MGMT0=0x1F、
+ * GYRO_CONFIG0=0x20、ACCEL_CONFIG0=0x21、数据从 0x09 起、软复位在 0x02 bit4），
+ * 但量程编码/数据布局一致，本驱动内部按 whoami 选寄存器表。 */
+#define ICM42670_WHO_AM_I_VAL 0x67
+#define ICM42688_ID_IS_ANY(id) (ICM42688_ID_IS_ICM(id) || (id) == ICM42670_WHO_AM_I_VAL)
+
 #define ICM42688_ODR_HZ 100
 
 typedef struct {
     i2c_dev_t i2c;
     bool ok;
+    bool is_42670;              /* true = ICM-42670-P 寄存器表 */
     uint8_t whoami;
     uint8_t acc_sel;            /* 0=±4g 1=±8g 2=±16g */
     uint8_t gyr_sel;            /* 0=±250 1=±500 2=±1000 3=±2000 dps */

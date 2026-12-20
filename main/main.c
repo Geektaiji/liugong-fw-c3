@@ -67,13 +67,14 @@ typedef struct {
     icm42688_t icm;
     mpu_t mpu;
     bool ok;
-    uint8_t kind;        /* 0=没认到 1=ICM-42688-P 2=MPU 3=ICM-42605 */
+    uint8_t kind;        /* 0=没认到 1=ICM-42688-P 2=MPU 3=ICM-42605 4=ICM-42670-P */
     uint8_t whoami;
 } imu_t;
 
 #define IMU_NAME       (g_imu.kind == 1 ? "ICM-42688-P" : \
                         (g_imu.kind == 2 ? "MPU-6050" : \
-                        (g_imu.kind == 3 ? "ICM-42605" : "IMU")))
+                        (g_imu.kind == 3 ? "ICM-42605" : \
+                        (g_imu.kind == 4 ? "ICM-42670-P" : "IMU"))))
 #define IMU_ADDR_MAIN  0x68
 #define IMU_ADDR_ALT   0x69
 
@@ -161,7 +162,7 @@ static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 /* 传感器探测：先试主地址，不通再试备用地址。焊好线不用重烧固件，3 s 后自己认出来 */
 static bool imu_read_any(imu_t *m, float a[3], float g[3])
 {
-    bool r = (m->kind == 1 || m->kind == 3) ? icm42688_read(&m->icm, a, g)
+    bool r = (m->kind == 1 || m->kind == 3 || m->kind == 4) ? icm42688_read(&m->icm, a, g)
                                             : mpu_read(&m->mpu, a, g);
     m->ok = r;
     return r;
@@ -171,36 +172,41 @@ static bool imu_probe(void)
 {
     g_imu.ok = false;
     g_imu.kind = 0;
-    if (i2c_dev_open(&g_imu_dev, 0x68, I2C_HZ) != ESP_OK) return false;
-    if (!i2c_ping(&g_imu_dev)) {
-        ESP_LOGW(TAG, "IMU 0x68 没有应答（接线或供电？）");
-        return false;
-    }
-    uint8_t id = 0;
-    if (i2c_rd(&g_imu_dev, 0x75, &id, 1) != ESP_OK) {
-        ESP_LOGW(TAG, "IMU 读 WHO_AM_I 失败");
-        return false;
-    }
-    ESP_LOGI(TAG, "IMU 0x68 WHO_AM_I=0x%02x", id);
-    g_imu.whoami = id;
-    if (ICM42688_ID_IS_ICM(id)) {
-        g_imu.kind = (id == 0x42) ? 3 : 1;
-        if (icm42688_init(&g_imu.icm, &g_imu_dev)) {
-            g_imu.ok = true;
-            ESP_LOGI(TAG, "IMU ok: %s WHO_AM_I=0x%02x", IMU_NAME, id);
-            return true;
+    /* 主地址 0x68 → 备用 0x69（模块 AD0 上拉就是 0x69；新换的陀螺仪模块实测在 0x69） */
+    static const uint8_t addrs[2] = { IMU_ADDR_MAIN, IMU_ADDR_ALT };
+    for (int k = 0; k < 2; k++) {
+        const uint8_t addr = addrs[k];
+        if (i2c_dev_open(&g_imu_dev, addr, I2C_HZ) != ESP_OK) continue;
+        if (!i2c_ping(&g_imu_dev)) continue;
+        uint8_t id = 0;
+        if (i2c_rd(&g_imu_dev, 0x75, &id, 1) != ESP_OK) {
+            ESP_LOGW(TAG, "IMU 0x%02x 读 WHO_AM_I 失败", addr);
+            continue;
         }
-    } else if (id == 0x68 || id == 0x70 || id == 0x71) {
-        g_imu.kind = 2;
-        if (mpu_init(&g_imu.mpu, &g_imu_dev)) {
-            g_imu.ok = true;
-            ESP_LOGI(TAG, "IMU ok: MPU-6050 WHO_AM_I=0x%02x", id);
-            return true;
+        ESP_LOGI(TAG, "IMU 0x%02x WHO_AM_I=0x%02x", addr, id);
+        g_imu.whoami = id;
+        if (ICM42688_ID_IS_ANY(id)) {   /* 含 ICM-42670-P(0x67) */
+            g_imu.kind = (id == 0x42) ? 3 : (id == 0x67 ? 4 : 1);
+            if (icm42688_init(&g_imu.icm, &g_imu_dev)) {
+                g_imu.ok = true;
+                ESP_LOGI(TAG, "IMU ok: %s WHO_AM_I=0x%02x @0x%02x", IMU_NAME, id, addr);
+                if (k) ESP_LOGW(TAG, "%s 应答在备用地址 0x%02x", IMU_NAME, addr);
+                return true;
+            }
+        } else if (id == 0x68 || id == 0x70 || id == 0x71) {
+            g_imu.kind = 2;
+            if (mpu_init(&g_imu.mpu, &g_imu_dev)) {
+                g_imu.ok = true;
+                ESP_LOGI(TAG, "IMU ok: MPU-6050 WHO_AM_I=0x%02x @0x%02x", id, addr);
+                if (k) ESP_LOGW(TAG, "%s 应答在备用地址 0x%02x", IMU_NAME, addr);
+                return true;
+            }
+        } else {
+            ESP_LOGW(TAG, "0x%02x 上的 WHO_AM_I=0x%02x 不认识", addr, id);
         }
-    } else {
-        ESP_LOGW(TAG, "0x68 上的 WHO_AM_I=0x%02x 不认识", id);
+        g_imu.kind = 0;
     }
-    g_imu.kind = 0;
+    ESP_LOGW(TAG, "IMU 0x%02x/0x%02x 都没有应答（接线或供电？）", IMU_ADDR_MAIN, IMU_ADDR_ALT);
     return false;
 }
 
