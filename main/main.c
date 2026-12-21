@@ -116,6 +116,9 @@ static int g_bb_ack[2] = {-1, -1};   /* 位操作探测 0x68/0x69 的 ACK：1=�
 #define FLAG_NO_BARO 0x10
 
 static stair_t g_stair;
+static float g_yaw_deg;              /* 绕重力轴的累计转角（标定分段用） */
+static volatile bool g_dump_on;      /* 标定记录正在往 BLE 倒 */
+static volatile int g_dump_idx;
 static imu_t g_imu;
 static baro_t g_baro;
 static attitude_t g_att;
@@ -345,6 +348,12 @@ static void sensor_task(void *arg)
             float a[3], g[3];
             if (imu_read_any(&g_imu, a, g)) {
                 attitude_update(&g_att, t, a, g, g_att_kp, g_att_bias_auto);
+                if (g_att.init) {
+                    /* 绕重力轴积分转速 → 累计转向角，用来认「平台转弯」 */
+                    float w = g[0] * g_att.ghat[0] + g[1] * g_att.ghat[1] + g[2] * g_att.ghat[2];
+                    g_yaw_deg += w * 0.01f;
+                    stair_calib_set_yaw(g_yaw_deg);
+                }
                 if (g_att_step && g_att.init) {
                     /* 陀螺姿态把加速度投影到竖直方向：抗手里横向晃动/摆臂误计步 */
                     stair_feed_vertical(&g_stair, t, attitude_vertical_g(&g_att, a));
@@ -415,6 +424,44 @@ static void sensor_task(void *arg)
                              bp, (double)g_baro.last_tc, bmin, bmax,
                              var > 0 ? sqrt(var) : 0.0, bn);
                     bn = 0; bsum = bsum2 = 0;
+                }
+            }
+        }
+
+        /* 开机后静止 2 s 自动取气压零点（只做一次；之后长按/命令 0x04 仍可复位） */
+        static bool boot_zero_done;
+        if (!boot_zero_done && t >= 3000) {
+            boot_zero_done = true;
+            if (g_stair.steps == 0 && !stair_calib_active()) {
+                stair_rebase_baro();
+                ESP_LOGI(TAG, "开机自动取零点（静置 3 s）");
+            }
+        }
+
+        /* 标定记录倒出：0xCA 帧，20 ms 一发，和正常 20 字节包用尾字节区分 */
+        if (g_dump_on && !stair_calib_active() && ble_connected()) {
+            static uint32_t last_dump;
+            if (t - last_dump >= 20) {
+                last_dump = t;
+                int total = stair_calib_count();
+                if (g_dump_idx >= total) {
+                    g_dump_on = false;
+                    ESP_LOGI(TAG, "标定记录发送完毕 %d 条", total);
+                } else {
+                    stair_calib_step_t rec;
+                    if (stair_calib_get(g_dump_idx, &rec)) {
+                        uint8_t b[20];
+                        memset(b, 0, sizeof(b));
+                        b[0] = 0xCA;
+                        b[1] = (uint8_t)g_dump_idx;
+                        b[2] = (uint8_t)total;
+                        b[3] = 0;
+                        memcpy(&b[4], &rec, sizeof(rec));
+                        b[18] = 0;
+                        b[19] = 0x5A;
+                        ble_notify(b, sizeof(b));
+                    }
+                    g_dump_idx++;
                 }
             }
         }
@@ -569,6 +616,24 @@ static void on_cmd(const uint8_t *data, size_t len)
     } else if (cmd == 0x04) {
         stair_rebase_baro();
         ESP_LOGI(TAG, "命令：气压基准复位");
+    } else if (cmd == 0x06) {
+        stair_clear_session(&g_stair);
+        stair_rebase_baro();
+        g_yaw_deg = 0;
+        stair_calib_set_yaw(0);
+        stair_calib_begin(now_ms());
+        g_dump_on = false;
+        g_dump_idx = 0;
+        ESP_LOGI(TAG, "命令：开始标定（清零 + 取零点 + 录制）");
+    } else if (cmd == 0x07) {
+        stair_calib_end();
+        g_dump_idx = 0;
+        g_dump_on = true;
+        ESP_LOGI(TAG, "命令：停止标定，共 %d 条记录，开始倒出", stair_calib_count());
+    } else if (cmd == 0x08) {
+        g_dump_idx = 0;
+        g_dump_on = true;
+        ESP_LOGI(TAG, "命令：重发标定记录");
     } else if (cmd == 0x05 && len >= 4) {
         uint8_t id = data[1];
         uint16_t v = (uint16_t)data[2] | ((uint16_t)data[3] << 8);

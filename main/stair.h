@@ -62,3 +62,26 @@ bool stair_set_param(uint8_t id, uint16_t v);
 uint16_t stair_get_param(uint8_t id);
 void stair_set_min_rise(float m);      /* 等价于 id=1，单位米 */
 float stair_get_min_rise(void);
+
+/* ── 标定录制（App 标定向导用）────────────────────────────────
+ * 记录会话里的每一次"步事件"（不论当下参数是否判成台阶），
+ * 由 App 按用户填的台阶数反算参数，并用同一段数据回放校验。
+ * 一条 14 字节，小端，和 main.c 的 0xCA 标定帧一一对应。 */
+#define STAIR_CALIB_CAP 160
+
+typedef struct __attribute__((packed)) {
+    uint32_t t_ms;       /* 距标定开始的时间，ms */
+    int16_t  rise_cm;    /* 这一步的抬升，有符号，cm */
+    uint16_t peak_cg;    /* 该步加速度峰值，0.01g */
+    uint16_t gap_ms;     /* 与上一步的间隔；第一步为 0 */
+    int16_t  yaw_ddeg;   /* 该步时刻的累计转向角，0.1° */
+    uint8_t  flags;      /* bit0: 当前参数下判为台阶 */
+    uint8_t  rsv;
+} stair_calib_step_t;
+
+void stair_calib_begin(uint32_t now_ms);
+void stair_calib_end(void);
+bool stair_calib_active(void);
+int  stair_calib_count(void);
+bool stair_calib_get(int i, stair_calib_step_t *out);
+void stair_calib_set_yaw(float deg);   /* main 每 10 ms 更新一次累计转向角 */

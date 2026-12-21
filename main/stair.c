@@ -61,7 +61,16 @@ static float    s_h[PRESS_CAP];
 static int      s_written;
 
 static int32_t  s_pend[PENDING_CAP];
+static float    s_pend_peak[PENDING_CAP];
 static int      s_pend_n;
+
+/* 标定录制 */
+static stair_calib_step_t s_cal[STAIR_CALIB_CAP];
+static int      s_cal_n;
+static bool     s_cal_on;
+static uint32_t s_cal_t0;
+static uint32_t s_cal_prev_ms;
+static float    s_cal_yaw;
 
 static float p0_pa;
 static stair_t *g_s;   /* 当前实例（单实例，简化传参） */
@@ -106,7 +115,7 @@ static float height_at(uint32_t t_ms)
     return before_h + f * (after_h - before_h);
 }
 
-static void classify(int32_t step_ms)
+static void classify(int32_t step_ms, float peak)
 {
     /* 还没喂过气压，什么也不判 */
     if (s_written == 0) return;
@@ -132,6 +141,22 @@ static void classify(int32_t step_ms)
         g_s->in_stair = true;
     }
 
+    if (s_cal_on && s_cal_n < STAIR_CALIB_CAP) {
+        stair_calib_step_t *c = &s_cal[s_cal_n++];
+        c->t_ms = (uint32_t)step_ms - s_cal_t0;
+        c->rise_cm = (int16_t)lrintf(rise * 100.0f);
+        float pk = peak;
+        if (pk < 0) pk = 0;
+        if (pk > 6.5f) pk = 6.5f;
+        c->peak_cg = (uint16_t)lrintf(pk * 100.0f);
+        c->gap_ms = (s_cal_prev_ms && (uint32_t)step_ms > s_cal_prev_ms)
+                        ? (uint16_t)((uint32_t)step_ms - s_cal_prev_ms) : 0;
+        c->yaw_ddeg = (int16_t)lrintf(s_cal_yaw * 10.0f);
+        c->flags = stair ? 1 : 0;
+        c->rsv = 0;
+        s_cal_prev_ms = (uint32_t)step_ms;
+    }
+
     g_s->hist[g_s->hist_n % 10] = stair ? 1 : 0;
     g_s->hist_n++;
     int n = g_s->hist_n < 10 ? g_s->hist_n : 10;
@@ -150,9 +175,11 @@ static void drain_pending(uint32_t now_ms)
 
     while (s_pend_n > 0 && (uint32_t)(now_ms - (uint32_t)s_pend[0]) >= need) {
         int32_t t = s_pend[0];
+        float pk = s_pend_peak[0];
         memmove(&s_pend[0], &s_pend[1], sizeof(int32_t) * (size_t)(s_pend_n - 1));
+        memmove(&s_pend_peak[0], &s_pend_peak[1], sizeof(float) * (size_t)(s_pend_n - 1));
         s_pend_n--;
-        classify(t);
+        classify(t, pk);
     }
 }
 
@@ -208,7 +235,10 @@ static void feed_signal(stair_t *s, uint32_t ms, float raw)
     s->last_peak_ms = ms;
     s->steps++;
 
-    if (s_pend_n < PENDING_CAP) s_pend[s_pend_n++] = (int32_t)ms;
+    if (s_pend_n < PENDING_CAP) {
+        s_pend_peak[s_pend_n] = s->lin_prev1;
+        s_pend[s_pend_n++] = (int32_t)ms;
+    }
     drain_pending(ms);
 
     if (s->stair_ms > 0) {
@@ -227,3 +257,28 @@ void stair_feed_vertical(stair_t *s, uint32_t ms, float vert_g)
 {
     feed_signal(s, ms, vert_g);
 }
+
+/* ---------- 标定录制 ---------- */
+
+void stair_calib_begin(uint32_t now_ms)
+{
+    s_cal_n = 0;
+    s_cal_on = true;
+    s_cal_t0 = now_ms;
+    s_cal_prev_ms = 0;
+}
+
+void stair_calib_end(void) { s_cal_on = false; }
+
+bool stair_calib_active(void) { return s_cal_on; }
+
+int stair_calib_count(void) { return s_cal_n; }
+
+bool stair_calib_get(int i, stair_calib_step_t *out)
+{
+    if (i < 0 || i >= s_cal_n || !out) return false;
+    *out = s_cal[i];
+    return true;
+}
+
+void stair_calib_set_yaw(float deg) { s_cal_yaw = deg; }
