@@ -8,3 +8,5 @@ fw-backup/
 tests/host_test
 build-*/
 build.v61-bak/
+ota_signing_key.pem
+backups/

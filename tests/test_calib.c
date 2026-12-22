@@ -40,6 +40,11 @@ int main(void)
     int n = stair_calib_count();
     printf("记录 %d 条，台阶 %u，抬升 %.2f m\n", n, (unsigned)s.stairs, (double)s.climb_m);
     int ok = n >= 8;
+    ok &= stair_set_param(1, 0);
+    ok &= stair_get_param(1) == 0;
+    ok &= !stair_set_param(1, 41);
+    ok &= stair_set_param(1, 10);
+    ok &= stair_get_param(1) == 10;
     for (int i = 0; i < n && i < 20; i++) {
         stair_calib_step_t c;
         stair_calib_get(i, &c);

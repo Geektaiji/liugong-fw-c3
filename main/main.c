@@ -26,6 +26,7 @@
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -33,6 +34,7 @@
 #include "ble_svc.h"
 #include "i2c_bus.h"
 #include "stair.h"
+#include "calibration_wire.h"
 #include "attitude.h"
 
 /* ---------------- 传感器选择 ---------------- */
@@ -114,11 +116,39 @@ static int g_bb_ack[2] = {-1, -1};   /* 位操作探测 0x68/0x69 的 ACK：1=�
 #define FLAG_CHARGING 0x04
 #define FLAG_NO_IMU 0x08
 #define FLAG_NO_BARO 0x10
+#define FLAG_STAIRS_PRESS 0x20   /* stairs 是气压逐级计数（每一级都算，App 不要再做单腿 2n+1） */
 
 static stair_t g_stair;
 static float g_yaw_deg;              /* 绕重力轴的累计转角（标定分段用） */
-static volatile bool g_dump_on;      /* 标定记录正在往 BLE 倒 */
-static volatile int g_dump_idx;
+/* 原始数据录制（调试录数据用，20 Hz）：时间/气压/竖直加速度/|a|/转向角/标记/当前算法台阶数 */
+#define RAW_CAP 1800                 /* 90 s @ 20 Hz */
+typedef struct __attribute__((packed)) {
+    uint32_t t_ms;
+    int32_t  pa_c;                   /* 气压 Pa × 100 */
+    int16_t  vert_mg;                /* 竖直加速度 mg（1/1000 g） */
+    int16_t  mag_mg;                 /* 加速度模长 mg */
+    int16_t  yaw_ddeg;               /* 累计转向角 0.1° */
+    uint8_t  mark;                   /* 位图：打标记 */
+    uint8_t  stairs8;                /* 当前算法台阶数低 8 位（对照用） */
+} raw_rec_t;
+static raw_rec_t g_raw_recs[RAW_CAP];
+static volatile uint16_t g_raw_n;
+static volatile bool g_raw_on;
+static volatile uint16_t g_raw_total;
+static bool g_raw_dump_on;
+static uint16_t g_raw_idx, g_raw_token;
+static volatile uint8_t g_raw_mark;
+static volatile float g_raw_vert, g_raw_mag;
+static float g_pa_lp;                /* 1 s 平滑气压（楼层标定取点用） */
+static bool  g_pa_lp_init;
+static float g_floor_mark[2];        /* 楼层标定：一层/二层气压 */
+static bool  g_floor_mark_ok[2];
+/* Only the sensor task mutates recording/dump state. */
+typedef struct { uint8_t cmd; uint16_t token; } calib_cmd_t;
+static QueueHandle_t g_calib_cmds;
+static bool g_dump_on;
+static int g_dump_idx;
+static uint16_t g_dump_token;
 static imu_t g_imu;
 static baro_t g_baro;
 static attitude_t g_att;
@@ -143,7 +173,7 @@ static bool imu_apply_cfg(void)
 
 static bool apply_stair_param(uint8_t id, uint16_t v)
 {
-    if (id <= 8) return stair_set_param(id, v);
+    if (id <= 8 || id == 15 || id == 16) return stair_set_param(id, v);
     switch (id) {
     case 9:  g_att_step = v != 0; return true;
     case 10: g_att_kp = v / 100.0f; return true;
@@ -304,6 +334,28 @@ static void battery_update(void)
 }
 
 /* ---------- 传感器 + 算法 ---------- */
+static void calib_handle_commands(uint32_t t)
+{
+    calib_cmd_t req;
+    while (g_calib_cmds && xQueueReceive(g_calib_cmds, &req, 0) == pdPASS) {
+        if (req.cmd == 0x06) {
+            g_dump_on = false;
+            stair_clear_session(&g_stair);
+            stair_rebase_baro();
+            g_yaw_deg = 0;
+            stair_calib_set_yaw(0);
+            stair_calib_begin(t);
+            ESP_LOGI(TAG, "命令：开始标定（清零 + 取零点 + 录制）");
+        } else {
+            if (req.cmd == 0x07) stair_calib_end();
+            if (stair_calib_active()) continue;
+            g_dump_idx = 0;
+            g_dump_token = req.token;
+            g_dump_on = true;
+        }
+    }
+}
+
 static void sensor_task(void *arg)
 {
     (void)arg;
@@ -312,6 +364,7 @@ static void sensor_task(void *arg)
 
     while (1) {
         uint32_t t = now_ms();
+        calib_handle_commands(t);
 
         /* 没找到的传感器每 3 s 重试一次：焊好线不用重新烧固件 */
         if ((!g_imu.ok || !g_baro.ok) && t - last_retry > 3000) {
@@ -353,13 +406,18 @@ static void sensor_task(void *arg)
                     float w = g[0] * g_att.ghat[0] + g[1] * g_att.ghat[1] + g[2] * g_att.ghat[2];
                     g_yaw_deg += w * 0.01f;
                     stair_calib_set_yaw(g_yaw_deg);
+                    stair_feed_yaw(g_yaw_deg);
                 }
                 if (g_att_step && g_att.init) {
                     /* 陀螺姿态把加速度投影到竖直方向：抗手里横向晃动/摆臂误计步 */
-                    stair_feed_vertical(&g_stair, t, attitude_vertical_g(&g_att, a));
+                    float vg = attitude_vertical_g(&g_att, a);
+                    g_raw_vert = vg;
+                    stair_feed_vertical(&g_stair, t, vg);
                 } else {
                     stair_feed_accel(&g_stair, t, a[0], a[1], a[2]);
+                    g_raw_vert = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
                 }
+                g_raw_mag = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
 #if VOFA_OUTPUT
                 /* VOFA+ FireWater 文本帧：逗号分隔、\n 结尾，一行 9 通道 */
                 float vroll = atan2f(a[1], a[2]) * 57.29578f;
@@ -407,6 +465,26 @@ static void sensor_task(void *arg)
             tick = 0;
             if (g_baro.ok && baro_read(&g_baro)) {
                 stair_feed_pressure(&g_stair, t, g_baro.last_pa);
+                if (!g_pa_lp_init) { g_pa_lp = g_baro.last_pa; g_pa_lp_init = true; }
+                else g_pa_lp += 0.05f * (g_baro.last_pa - g_pa_lp);
+                if (g_raw_on) {
+                    if (g_raw_n < RAW_CAP) {
+                        raw_rec_t *r = &g_raw_recs[g_raw_n];
+                        r->t_ms = t;
+                        r->pa_c = (int32_t)lroundf(g_baro.last_pa * 100.0f);
+                        r->vert_mg = (int16_t)lroundf(g_raw_vert * 1000.0f);
+                        r->mag_mg = (int16_t)lroundf(g_raw_mag * 1000.0f);
+                        r->yaw_ddeg = (int16_t)lroundf(g_yaw_deg * 10.0f);
+                        r->mark = g_raw_mark;
+                        r->stairs8 = (uint8_t)(g_stair.stairs & 0xFF);
+                        g_raw_mark = 0;
+                        g_raw_n++;
+                    } else {
+                        g_raw_on = false;
+                        g_raw_total = g_raw_n;
+                        ESP_LOGW(TAG, "原始数据缓冲满 %u 条，已停止", (unsigned)g_raw_n);
+                    }
+                }
                 /* 串口 1 Hz 输出气压/温度（纯 ASCII），顺带这一秒内的起伏统计 */
                 static uint32_t last_baro_log;
                 /* 用 double 累加：P≈102000，float 的 x² 会把方差吃光（有效位不够） */
@@ -444,7 +522,14 @@ static void sensor_task(void *arg)
             if (t - last_dump >= 20) {
                 last_dump = t;
                 int total = stair_calib_count();
-                if (g_dump_idx >= total) {
+                if (g_dump_token != 0 && (total == 0 || total >= STAIR_CALIB_CAP)) {
+                    /* At capacity we cannot distinguish an exact fit from truncation. */
+                    const uint8_t end[20] = { [0] = 0xCA, [2] = total == 0 ? 0 : UINT8_MAX,
+                                              [3] = (uint8_t)g_dump_token,
+                                              [18] = (uint8_t)(g_dump_token >> 8), [19] = 0x5A };
+                    ble_notify(end, sizeof(end));
+                    g_dump_on = false;
+                } else if (g_dump_idx >= total) {
                     g_dump_on = false;
                     ESP_LOGI(TAG, "标定记录发送完毕 %d 条", total);
                 } else {
@@ -455,13 +540,37 @@ static void sensor_task(void *arg)
                         b[0] = 0xCA;
                         b[1] = (uint8_t)g_dump_idx;
                         b[2] = (uint8_t)total;
-                        b[3] = 0;
+                        b[3] = (uint8_t)g_dump_token;
                         memcpy(&b[4], &rec, sizeof(rec));
-                        b[18] = 0;
+                        b[18] = (uint8_t)(g_dump_token >> 8);
                         b[19] = 0x5A;
                         ble_notify(b, sizeof(b));
                     }
                     g_dump_idx++;
+                }
+            }
+        }
+
+        /* 原始数据回传：20 ms 一帧，0xCD + idx(u16) + token(u8) + 16 字节记录；idx=0xFFFF 为结束 */
+        if (g_raw_dump_on && ble_connected()) {
+            static uint32_t last_raw_dump;
+            if (t - last_raw_dump >= 20) {
+                last_raw_dump = t;
+                uint8_t b[20];
+                memset(b, 0, sizeof(b));
+                b[0] = 0xCD;
+                b[3] = (uint8_t)g_raw_token;
+                if (g_raw_idx >= g_raw_total) {
+                    b[1] = 0xFF; b[2] = 0xFF;
+                    ble_notify(b, sizeof(b));
+                    g_raw_dump_on = false;
+                    ESP_LOGI(TAG, "命令：原始数据回传完毕 %u 条", (unsigned)g_raw_total);
+                } else {
+                    b[1] = (uint8_t)(g_raw_idx & 0xFF);
+                    b[2] = (uint8_t)(g_raw_idx >> 8);
+                    memcpy(&b[4], &g_raw_recs[g_raw_idx], 16);
+                    ble_notify(b, sizeof(b));
+                    g_raw_idx++;
                 }
             }
         }
@@ -511,6 +620,7 @@ static void build_packet(uint8_t *b)
     if (g_stair.baro_ok) flags |= FLAG_BARO_OK;
     if (!g_imu.ok) flags |= FLAG_NO_IMU;
     if (!g_baro.ok) flags |= FLAG_NO_BARO;
+    if (g_stair.baro_ok) flags |= FLAG_STAIRS_PRESS;
     b[13] = flags;
     b[14] = g_seq++;
     /* [15..16] 气压 Pa/2（u16，0=无效）  [17..18] 温度 ℃×100（i16）——旧 App 当预留字节忽略 */
@@ -545,20 +655,22 @@ typedef struct {
 } stair_param_def_t;
 
 static const stair_param_def_t k_stair_params[] = {
-    {1,   10,   3,     40,    "台阶识别高度cm"},
+    {1,   10,   0,     40,    "台阶识别高度cm"},
     {2,   35,   10,    60,    "单步最大计入cm"},
     {3,   6000, 1000,  30000, "爬楼保持ms"},
     {4,   350,  100,   800,   "窗口最大半宽ms"},
     {5,   100,  50,    300,   "窗口最小半宽ms"},
-    {6,   55,   20,    150,   "计步阈值下限0.01g"},
-    {7,   55,   20,    100,   "计步比例%"},
-    {8,   300,  150,   1500,  "最小步间隔ms"},
+    {6,   30,   20,    150,   "计步阈值下限0.01g"},
+    {7,   45,   20,    100,   "计步比例%"},
+    {8,   250,  150,   1500,  "最小步间隔ms"},
     {9,   1,    0,     1,     "姿态投影计步0/1"},
     {10,  100,  10,    500,   "姿态校正增益0.01/s"},
     {11,  1,    0,     1,     "陀螺零偏标定0/1"},
     {12,  1,    0,     2,     "加速度量程0:4g1:8g2:16g"},
     {13,  1,    0,     3,     "陀螺量程0:2501:5002:10003:2000"},
     {14,  1,    0,     2,     "ODR0:50 1:100 2:200Hz"},
+    {15,  0,    0,     65535, "一层→二层气压差0.01Pa"},
+    {16,  0,    0,     100,   "这一层固定台阶数"},
 };
 #define N_STAIR_PARAMS (sizeof(k_stair_params) / sizeof(k_stair_params[0]))
 
@@ -567,6 +679,30 @@ static const stair_param_def_t *stair_param_def(uint8_t id)
     for (size_t i = 0; i < N_STAIR_PARAMS; i++)
         if (k_stair_params[i].id == id) return &k_stair_params[i];
     return NULL;
+}
+
+/* A single NVS scalar makes the pair one persisted value, not two independently
+ * visible updates. Legacy p1/p2 keys are still read on first boot after upgrade. */
+static const char *CALIB_PAIR_KEY = "calib_pair";
+
+static bool stair_pair_save(uint8_t p1, uint8_t p2)
+{
+    nvs_handle_t h;
+    esp_err_t rc = nvs_open("stair", NVS_READWRITE, &h);
+    if (rc == ESP_OK) {
+        uint32_t packed = (uint32_t)p1 | ((uint32_t)p2 << 8);
+        rc = nvs_set_u32(h, CALIB_PAIR_KEY, packed);
+        if (rc == ESP_OK) rc = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (rc != ESP_OK) ESP_LOGW(TAG, "标定参数写入 NVS 失败: %s", esp_err_to_name(rc));
+    return rc == ESP_OK;
+}
+
+static bool stair_pair_apply(uint8_t p1, uint8_t p2)
+{
+    /* Both ranges were validated before storage; these setters have no I/O. */
+    return apply_stair_param(1, p1) && apply_stair_param(2, p2);
 }
 
 static void stair_param_save(uint8_t id, uint16_t v)
@@ -585,14 +721,21 @@ static void stair_params_load(void)
 {
     nvs_handle_t h;
     bool opened = nvs_open("stair", NVS_READONLY, &h) == ESP_OK;
+    uint32_t pair = 0;
+    const bool pair_read = opened && nvs_get_u32(h, CALIB_PAIR_KEY, &pair) == ESP_OK;
+    const unsigned p1 = pair & 0xff, p2 = pair >> 8;
+    const bool have_pair = pair_read && p1 >= 3 && p1 <= 40 && p2 >= 10 && p2 <= 60;
     for (size_t i = 0; i < N_STAIR_PARAMS; i++) {
         const stair_param_def_t *d = &k_stair_params[i];
         uint16_t v = d->def;
         char key[8];
         snprintf(key, sizeof(key), "p%u", (unsigned)d->id);
-        if (opened) {
+        if (have_pair && d->id <= 2) {
+            v = d->id == 1 ? (uint16_t)p1 : (uint16_t)p2;
+        } else if (opened) {
             uint16_t stored = 0;
             if (nvs_get_u16(h, key, &stored) == ESP_OK && stored >= d->lo && stored <= d->hi) v = stored;
+
         }
         if (!apply_stair_param(d->id, v))
             ESP_LOGW(TAG, "参数 %u=%u 无效，用默认 %u", (unsigned)d->id, (unsigned)v, (unsigned)d->def);
@@ -602,6 +745,9 @@ static void stair_params_load(void)
              stair_get_param(1), stair_get_param(2), stair_get_param(3),
              stair_get_param(5), stair_get_param(4),
              stair_get_param(6), stair_get_param(7), stair_get_param(8));
+    ESP_LOGI(TAG, "楼层标定：ΔP=%u.%02u Pa · %u 级（0=未标定，按 16.7cm/级）",
+             (unsigned)(stair_get_param(15) / 100), (unsigned)(stair_get_param(15) % 100),
+             (unsigned)stair_get_param(16));
     ESP_LOGI(TAG, "参数：姿态投影%d 校正增益%.2f/s 零偏标定%d IMU量程 sel=%u/%u ODRsel=%u",
              g_att_step ? 1 : 0, (double)g_att_kp, g_att_bias_auto ? 1 : 0,
              g_imu_acc_sel, g_imu_gyr_sel, g_imu_odr_sel);
@@ -616,37 +762,87 @@ static void on_cmd(const uint8_t *data, size_t len)
     } else if (cmd == 0x04) {
         stair_rebase_baro();
         ESP_LOGI(TAG, "命令：气压基准复位");
-    } else if (cmd == 0x06) {
-        stair_clear_session(&g_stair);
-        stair_rebase_baro();
-        g_yaw_deg = 0;
-        stair_calib_set_yaw(0);
-        stair_calib_begin(now_ms());
-        g_dump_on = false;
-        g_dump_idx = 0;
-        ESP_LOGI(TAG, "命令：开始标定（清零 + 取零点 + 录制）");
-    } else if (cmd == 0x07) {
-        stair_calib_end();
-        g_dump_idx = 0;
-        g_dump_on = true;
-        ESP_LOGI(TAG, "命令：停止标定，共 %d 条记录，开始倒出", stair_calib_count());
-    } else if (cmd == 0x08) {
-        g_dump_idx = 0;
-        g_dump_on = true;
-        ESP_LOGI(TAG, "命令：重发标定记录");
-    } else if (cmd == 0x05 && len >= 4) {
+    } else if (cmd >= 0x06 && cmd <= 0x08) {
+        if (len != 1 && !(len == 3 && cmd != 0x06)) return;
+        calib_cmd_t req = { .cmd = cmd };
+        if (len == 3) req.token = (uint16_t)data[1] | ((uint16_t)data[2] << 8);
+        if (!g_calib_cmds || xQueueSend(g_calib_cmds, &req, 0) != pdPASS)
+            ESP_LOGW(TAG, "标定命令队列不可用");
+    } else if (cmd == 0x0B && len >= 1) {
+        g_raw_dump_on = false;
+        g_raw_n = 0;
+        g_raw_mark = 0;
+        g_raw_on = true;
+        ESP_LOGI(TAG, "命令：开始录原始数据（20 Hz，最多 %d 条）", RAW_CAP);
+    } else if (cmd == 0x0C && len >= 1) {
+        g_raw_on = false;
+        g_raw_total = g_raw_n;
+        ESP_LOGI(TAG, "命令：停止录原始数据，共 %u 条（%.1f s）",
+                 (unsigned)g_raw_total, (double)g_raw_total * 0.05);
+    } else if (cmd == 0x0D && len >= 3) {
+        g_raw_token = (uint16_t)(data[1] | (data[2] << 8));
+        g_raw_idx = 0;
+        g_raw_dump_on = true;
+        ESP_LOGI(TAG, "命令：回传原始数据 %u 条 token=%u", (unsigned)g_raw_total, (unsigned)g_raw_token);
+    } else if (cmd == 0x0E && len >= 2) {
+        g_raw_mark |= (uint8_t)(1u << (data[1] & 7));
+        ESP_LOGI(TAG, "命令：打标记 %u", (unsigned)data[1]);
+    } else if (cmd == 0x09 && len >= 2) {
+        /* 楼层标定：记当前（1 s 平滑）气压为第 data[1] 层（0=一层 1=二层） */
+        uint8_t slot = data[1];
+        if (slot < 2 && g_pa_lp_init) {
+            g_floor_mark[slot] = g_pa_lp;
+            g_floor_mark_ok[slot] = true;
+            ESP_LOGI(TAG, "命令：记%s气压 = %.2f Pa", slot ? "二层" : "一层", (double)g_pa_lp);
+        } else {
+            ESP_LOGW(TAG, "命令：记楼层气压失败（slot=%u baro=%d）", (unsigned)slot, g_pa_lp_init ? 1 : 0);
+        }
+    } else if (cmd == 0x0A && len >= 3) {
+        /* 楼层标定收尾：0x0A <N lo> <N hi>，用两层气压差 ÷ N 得到每级气压并存 NVS */
+        int n = (int)data[1] | ((int)data[2] << 8);
+        float dp = fabsf(g_floor_mark[0] - g_floor_mark[1]);
+        if (!g_floor_mark_ok[0] || !g_floor_mark_ok[1]) {
+            ESP_LOGW(TAG, "命令：楼层标定缺一层或二层气压，请先记一层、二层");
+        } else if (n < 3 || n > 100) {
+            ESP_LOGW(TAG, "命令：楼层标定级数 %d 超出 3~100", n);
+        } else if (dp < 2.0f || dp > 300.0f) {
+            ESP_LOGW(TAG, "命令：两层气压差 %.2f Pa 不合理（2~300 Pa）", (double)dp);
+        } else {
+            uint16_t cpa = (uint16_t)lroundf(dp * 100.0f);
+            if (apply_stair_param(15, cpa) && apply_stair_param(16, (uint16_t)n)) {
+                stair_param_save(15, cpa);
+                stair_param_save(16, (uint16_t)n);
+                ESP_LOGI(TAG, "楼层标定完成：ΔP=%.2f Pa · %d 级 → 每级 %.3f Pa (%.1f cm)",
+                         (double)dp, n, (double)dp / n, (double)(dp / n) * 8.43);
+            }
+        }
+    } else if (cmd == 0x05 && len >= 2) {
         uint8_t id = data[1];
+        if (id == 0) {
+            uint8_t ack[8];
+            if (calibration_save_request(data, len, ack, stair_pair_save, stair_pair_apply))
+                ble_notify(ack, sizeof(ack));
+            return;
+        }
+        if (len != 4) return;
         uint16_t v = (uint16_t)data[2] | ((uint16_t)data[3] << 8);
         const stair_param_def_t *d = stair_param_def(id);
         if (!d) {
             ESP_LOGW(TAG, "命令：未知参数 id=%u", (unsigned)id);
             return;
         }
-        if (v < d->lo || v > d->hi || !apply_stair_param(id, v)) {
+        if (v < d->lo || v > d->hi) {
             ESP_LOGW(TAG, "命令：%s=%u 超出 %u~%u，忽略", d->name, (unsigned)v, (unsigned)d->lo, (unsigned)d->hi);
             return;
         }
-        stair_param_save(id, v);
+        if (id <= 2) {
+            uint8_t p1 = id == 1 ? (uint8_t)v : (uint8_t)stair_get_param(1);
+            uint8_t p2 = id == 2 ? (uint8_t)v : (uint8_t)stair_get_param(2);
+            if (!stair_pair_save(p1, p2) || !apply_stair_param(id, v)) return;
+        } else {
+            if (!apply_stair_param(id, v)) return;
+            stair_param_save(id, v);
+        }
         ESP_LOGI(TAG, "命令：%s = %u", d->name, (unsigned)v);
     }
 }
@@ -790,6 +986,7 @@ void app_main(void)
 
     xTaskCreate(led_task, "led", 2048, NULL, 2, NULL);
     xTaskCreate(btn_task, "btn", 3072, NULL, 3, NULL);
+    g_calib_cmds = xQueueCreate(8, sizeof(calib_cmd_t));
     xTaskCreate(sensor_task, "sensor", 4096, NULL, 6, NULL);
     xTaskCreate(report_task, "report", 3072, NULL, 4, NULL);
 

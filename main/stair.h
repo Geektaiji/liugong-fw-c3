@@ -1,6 +1,7 @@
-/* 爬楼识别：加速度数步 + 气压（SPL06 25 Hz，比手机 5 Hz 细得多）判"这一级抬了多少"。
- * 判据与 App 里的 StairDetector 同源：每一步取 h(t+半窗) − h(t−半窗)，≥10 cm 记一级台阶；
- * 半窗跟着步周期走（0.10–0.35 s，气压采样率高所以能收得比手机紧）。 */
+/* 爬楼识别：气压计（BMP-581 20 Hz）逐级台阶计数。
+ * 每上一级台阶气压降 ~0.02 hPa（16–17 cm）；按"参考平台 → 下降段 → 稳定/回升"结算一级，
+ * 气压反映的是身体的升降，双脚各上一级都算（不再依赖单腿 IMU 步态去门控，也不会只数到一只脚）。
+ * 加速度只负责数步（steps）和判断人是否在走动（近 3 s 有 IMU 步峰才计台阶，电梯/静置不计）。 */
 #pragma once
 
 #include <stdbool.h>
@@ -29,6 +30,7 @@ typedef struct {
     uint32_t stair_prev_ms;
     int hist[10];           // 最近 10 步：1 台阶 / 0 平地
     int hist_n;
+    uint8_t flights;        // 本段爬楼里陀螺检测到几次掉头（到平台换段）
 } stair_t;
 
 void stair_reset(stair_t *s);
@@ -85,3 +87,4 @@ bool stair_calib_active(void);
 int  stair_calib_count(void);
 bool stair_calib_get(int i, stair_calib_step_t *out);
 void stair_calib_set_yaw(float deg);   /* main 每 10 ms 更新一次累计转向角 */
+void stair_feed_yaw(float deg);        /* 累计转向角（度）：掉头 ≥90° 当作到平台换段 */

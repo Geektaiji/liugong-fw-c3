@@ -1,4 +1,5 @@
 #include "ble_svc.h"
+#include "ota_ble.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -39,19 +40,24 @@ static int gatt_access(uint16_t conn, uint16_t attr,
     (void)conn;
     (void)attr;
     if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
-        uint8_t buf[8] = {0};
+        uint8_t buf[245] = {0};
         uint16_t out = 0;
         uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
-        if (len > sizeof(buf)) len = sizeof(buf);
+        if (len > sizeof(buf)) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
         if (ble_hs_mbuf_to_flat(ctxt->om, buf, len, &out) != 0) return BLE_ATT_ERR_UNLIKELY;
         if (out >= 1) {
+            if (buf[0] >= 0xF0) {
+                bool accepted = ota_ble_handle(buf, out);
+                if (!accepted) ESP_LOGW(TAG, "OTA 帧 0x%02x 被拒绝", buf[0]);
+                return accepted ? 0 : BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            }
             ESP_LOGI(TAG, "命令 0x%02x len=%u", buf[0], (unsigned)out);
             if (s_on_cmd) s_on_cmd(buf, out);
         }
         return 0;
     }
     if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
-        static const uint8_t ver[] = {0x01, 0x00, 0xA5};   // 版本号，可选
+        static const uint8_t ver[] = {0x01, 0x01, 0xA5};   // 1.1: signed BLE OTA
         if (os_mbuf_append(ctxt->om, ver, sizeof(ver)) != 0) return BLE_ATT_ERR_INSUFFICIENT_RES;
         return 0;
     }
@@ -62,7 +68,7 @@ static const struct ble_gatt_chr_def chars[] = {
     {
         .uuid = &rx_uuid.u,
         .access_cb = gatt_access,
-        .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
+        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
     },
     {
         .uuid = &tx_uuid.u,
@@ -132,6 +138,7 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
 
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGW(TAG, "断开 reason=%d", ev->disconnect.reason);
+        ota_ble_abort();
         s_conn = BLE_HS_CONN_HANDLE_NONE;
         s_subscribed = false;
         adv_start();
