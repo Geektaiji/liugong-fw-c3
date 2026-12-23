@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.c" "i2c_bus.c" "icm42688.c" "bmp581.c" "mpu6050.c" "spl06.c" "stair.c" "attitude.c" "ble_svc.c" "ota_ble.c"
+    SRCS "main.c" "i2c_bus.c" "icm42688.c" "hxy_icm42688.c" "bmp581.c" "mpu6050.c" "spl06.c" "stair.c" "attitude.c" "ble_svc.c" "ota_ble.c"
     INCLUDE_DIRS "."
     REQUIRES driver nvs_flash bt esp_adc
     PRIV_REQUIRES app_update

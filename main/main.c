@@ -64,19 +64,22 @@
  * 换传感器不用改 -DUSE_ICM42688 重新编译，直接跑。 */
 #include "icm42688.h"
 #include "mpu6050.h"
+#include "hxy_icm42688.h"   /* 华轩阳 HXY 版 ICM-42688P（0x19/0x18，WHO_AM_I 0x01=0x6A，另一套寄存器表） */
 
 typedef struct {
     icm42688_t icm;
     mpu_t mpu;
+    hxy42688_t hxy;
     bool ok;
-    uint8_t kind;        /* 0=没认到 1=ICM-42688-P 2=MPU 3=ICM-42605 4=ICM-42670-P */
+    uint8_t kind;        /* 0=没认到 1=ICM-42688-P 2=MPU 3=ICM-42605 4=ICM-42670-P 5=ICM-42688P(HXY) */
     uint8_t whoami;
 } imu_t;
 
 #define IMU_NAME       (g_imu.kind == 1 ? "ICM-42688-P" : \
                         (g_imu.kind == 2 ? "MPU-6050" : \
                         (g_imu.kind == 3 ? "ICM-42605" : \
-                        (g_imu.kind == 4 ? "ICM-42670-P" : "IMU"))))
+                        (g_imu.kind == 4 ? "ICM-42670-P" : \
+                        (g_imu.kind == 5 ? "ICM-42688P-HXY" : "IMU")))))
 #define IMU_ADDR_MAIN  0x68
 #define IMU_ADDR_ALT   0x69
 
@@ -165,6 +168,8 @@ static bool imu_apply_cfg(void)
 {
 #if USE_ICM42688
     if (!g_imu.ok || g_imu.kind == 0 || g_imu.kind == 2) return true;   /* 还没认到 / MPU 不用这套 */
+    if (g_imu.kind == 5)
+        return hxy42688_configure(&g_imu.hxy, g_imu_acc_sel, g_imu_gyr_sel, g_imu_odr_sel);
     return icm42688_configure(&g_imu.icm, g_imu_acc_sel, g_imu_gyr_sel, g_imu_odr_sel);
 #else
     return true;
@@ -195,7 +200,8 @@ static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 /* 传感器探测：先试主地址，不通再试备用地址。焊好线不用重烧固件，3 s 后自己认出来 */
 static bool imu_read_any(imu_t *m, float a[3], float g[3])
 {
-    bool r = (m->kind == 1 || m->kind == 3 || m->kind == 4) ? icm42688_read(&m->icm, a, g)
+    bool r = (m->kind == 5) ? hxy42688_read(&m->hxy, a, g)
+           : (m->kind == 1 || m->kind == 3 || m->kind == 4) ? icm42688_read(&m->icm, a, g)
                                             : mpu_read(&m->mpu, a, g);
     m->ok = r;
     return r;
@@ -239,7 +245,32 @@ static bool imu_probe(void)
         }
         g_imu.kind = 0;
     }
-    ESP_LOGW(TAG, "IMU 0x%02x/0x%02x 都没有应答（接线或供电？）", IMU_ADDR_MAIN, IMU_ADDR_ALT);
+
+    /* 华轩阳 HXY 版 ICM-42688P：I2C 0x19/0x18，WHO_AM_I 在 0x01，寄存器表与正牌完全不同。
+     * 放在 0x68/0x69 之后：正牌件先按原路径认，HXY 版再多试两个地址。 */
+    static const uint8_t hxy_addrs[2] = { HXY42688_ADDR_MAIN, HXY42688_ADDR_ALT };
+    for (int k = 0; k < 2; k++) {
+        const uint8_t addr = hxy_addrs[k];
+        if (i2c_dev_open(&g_imu_dev, addr, I2C_HZ) != ESP_OK) continue;
+        if (!i2c_ping(&g_imu_dev)) continue;
+        uint8_t id = 0;
+        if (i2c_rd(&g_imu_dev, HXY42688_WHO_AM_I_REG, &id, 1) != ESP_OK) continue;
+        ESP_LOGI(TAG, "IMU 0x%02x HXY WHO_AM_I(0x01)=0x%02x", addr, id);
+        if (id != HXY42688_WHO_AM_I_VAL) {
+            ESP_LOGW(TAG, "0x%02x 的 WHO_AM_I=0x%02x 不认识", addr, id);
+            continue;
+        }
+        g_imu.whoami = id;
+        g_imu.kind = 5;
+        if (hxy42688_init(&g_imu.hxy, &g_imu_dev)) {
+            g_imu.ok = true;
+            ESP_LOGI(TAG, "IMU ok: %s WHO_AM_I=0x%02x @0x%02x", IMU_NAME, id, addr);
+            return true;
+        }
+        g_imu.kind = 0;
+    }
+
+    ESP_LOGW(TAG, "IMU 0x68/0x69/0x19/0x18 都没有应答（接线或供电？）");
     return false;
 }
 
