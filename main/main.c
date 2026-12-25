@@ -157,6 +157,8 @@ typedef struct { uint32_t t_ms; int16_t v[6]; } stream_smp_t;
 static stream_smp_t g_stream_buf[STREAM_CAP];
 static volatile uint8_t g_stream_head, g_stream_tail;
 static volatile bool g_stream_on;
+static volatile uint16_t g_stream_req_hz;
+static volatile uint8_t g_stream_itv = 5;   /* 本帧样本间隔 ms（按请求速率抽取后） */
 static uint8_t g_stream_seq;
 static uint32_t g_st_pushed, g_st_sent, g_st_frames;
 static float g_pa_lp;                /* 1 s 平滑气压（楼层标定取点用） */
@@ -414,6 +416,20 @@ static void sensor_task(void *arg)
         uint32_t t = now_ms();
         calib_handle_commands(t);
 
+        /* 原始流要 >100 Hz 时临时把 ODR 抬到 200 Hz，停流恢复（不改 NVS 里用户存的 p14） */
+        static uint8_t stream_odr_prev = 0xFF;
+        if (g_stream_on && g_stream_req_hz > 100 && g_imu_odr_sel != 2 && g_imu.ok) {
+            if (stream_odr_prev == 0xFF) stream_odr_prev = g_imu_odr_sel;
+            g_imu_odr_sel = 2;
+            imu_apply_cfg();
+            ESP_LOGI(TAG, "原始流 >100 Hz：临时把 ODR 切到 200 Hz");
+        } else if (!g_stream_on && stream_odr_prev != 0xFF) {
+            g_imu_odr_sel = stream_odr_prev;
+            stream_odr_prev = 0xFF;
+            imu_apply_cfg();
+            ESP_LOGI(TAG, "原始流停止：ODR 恢复 %u", (unsigned)g_imu_odr_sel);
+        }
+
         /* 没找到的传感器每 3 s 重试一次：焊好线不用重新烧固件 */
         if ((!g_imu.ok || !g_baro.ok) && t - last_retry > 3000) {
             last_retry = t;
@@ -444,15 +460,24 @@ static void sensor_task(void *arg)
             }
         }
 
-        /* 加速度 100 Hz */
+        /* 加速度：主循环 5 ms = 200 Hz。ODR 50/100/200 → 每 4/2/1 次读一次当「新样本」喂算法，
+         * 这样默认 ODR=100 时算法看到的节奏和改 5 ms 前完全一样（不会把重复样本喂进去）。 */
         if (g_imu.ok) {
             float a[3], g[3];
             if (imu_read_any(&g_imu, a, g)) {
+                static uint8_t div_cnt;
+                uint8_t div = g_imu_odr_sel == 0 ? 4 : (g_imu_odr_sel == 1 ? 2 : 1);
+                bool new_smp = (++div_cnt % div) == 0;
+                if (new_smp) {
                 attitude_update(&g_att, t, a, g, g_att_kp, g_att_bias_auto);
                 if (g_att.init) {
                     /* 绕重力轴积分转速 → 累计转向角，用来认「平台转弯」 */
                     float w = g[0] * g_att.ghat[0] + g[1] * g_att.ghat[1] + g[2] * g_att.ghat[2];
-                    g_yaw_deg += w * 0.01f;
+                    static uint32_t last_yaw_t;
+                    float ydt = last_yaw_t ? (float)(t - last_yaw_t) * 0.001f : 0.01f;
+                    if (ydt > 0.05f) ydt = 0.05f;
+                    last_yaw_t = t;
+                    g_yaw_deg += w * ydt;
                     stair_calib_set_yaw(g_yaw_deg);
                     stair_feed_yaw(g_yaw_deg);
                 }
@@ -466,20 +491,31 @@ static void sensor_task(void *arg)
                     g_raw_vert = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
                 }
                 g_raw_mag = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
-                if (g_stream_on) {                 /* 100 Hz 原始 IMU 入环形缓冲，report_task 组帧发 */
-                    uint8_t nx = (uint8_t)(g_stream_head + 1);          /* 自由跑的 8 位计数，取模只用来索引 */
-                    if ((uint8_t)(nx - g_stream_tail) < STREAM_CAP) {   /* head/tail 同为自由计数才能正确判满 */
-                        stream_smp_t *ss = &g_stream_buf[g_stream_head % STREAM_CAP];
-                        ss->t_ms = t;
-                        ss->v[0] = (int16_t)lroundf(a[0] * 1000.0f);
-                        ss->v[1] = (int16_t)lroundf(a[1] * 1000.0f);
-                        ss->v[2] = (int16_t)lroundf(a[2] * 1000.0f);
-                        ss->v[3] = (int16_t)lroundf(g[0] * 10.0f);
-                        ss->v[4] = (int16_t)lroundf(g[1] * 10.0f);
-                        ss->v[5] = (int16_t)lroundf(g[2] * 10.0f);
-                        g_stream_head = nx;
-                        g_st_pushed++;
+                if (g_stream_on) {                 /* 原始 IMU 入环形缓冲，report_task 组帧发 */
+                    /* 按请求速率抽取：当前新样本率 = 200/div（ODR 50/100/200 → 50/100/200 Hz） */
+                    static uint8_t sk_cnt;
+                    uint16_t eff = (uint16_t)(200 / div);
+                    uint16_t want = g_stream_req_hz ? g_stream_req_hz : eff;
+                    uint16_t sk = eff / want;
+                    if (sk < 1) sk = 1;
+                    g_stream_itv = (uint8_t)(5 * sk);
+                    if (++sk_cnt >= sk) {
+                        sk_cnt = 0;
+                        uint8_t nx = (uint8_t)(g_stream_head + 1);          /* 自由跑的 8 位计数，取模只用来索引 */
+                        if ((uint8_t)(nx - g_stream_tail) < STREAM_CAP) {   /* head/tail 同为自由计数才能正确判满 */
+                            stream_smp_t *ss = &g_stream_buf[g_stream_head % STREAM_CAP];
+                            ss->t_ms = t;
+                            ss->v[0] = (int16_t)lroundf(a[0] * 1000.0f);
+                            ss->v[1] = (int16_t)lroundf(a[1] * 1000.0f);
+                            ss->v[2] = (int16_t)lroundf(a[2] * 1000.0f);
+                            ss->v[3] = (int16_t)lroundf(g[0] * 10.0f);
+                            ss->v[4] = (int16_t)lroundf(g[1] * 10.0f);
+                            ss->v[5] = (int16_t)lroundf(g[2] * 10.0f);
+                            g_stream_head = nx;
+                            g_st_pushed++;
+                        }
                     }
+                }
                 }
 #if VOFA_OUTPUT
                 /* VOFA+ FireWater 文本帧：逗号分隔、\n 结尾，一行 9 通道 */
@@ -522,10 +558,10 @@ static void sensor_task(void *arg)
             }
         }
 
-        /* 气压 20 Hz（每 5 个 10 ms 周期读一次，与 BMP581 的 ODR 对齐） */
-        static int tick;
-        if (++tick >= 5) {
-            tick = 0;
+        /* 气压 20 Hz（按时间 50 ms 一次，与 BMP581 的 ODR 对齐；主循环改 5 ms 后不能再用计数） */
+        static uint32_t last_baro_t;
+        if (t - last_baro_t >= 50) {
+            last_baro_t = t;
             if (g_baro.ok && baro_read(&g_baro)) {
                 stair_feed_pressure(&g_stair, t, g_baro.last_pa);
                 if (!g_pa_lp_init) { g_pa_lp = g_baro.last_pa; g_pa_lp_init = true; }
@@ -646,7 +682,8 @@ static void sensor_task(void *arg)
                      (double)g_baro.last_pa, (double)g_baro.last_tc, g_batt,
                      g_imu.ok ? "" : " | 无IMU", g_baro.ok ? "" : " | 无气压");
         }
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelay(pdMS_TO_TICKS(5));       /* 5 ms = 200 Hz 主循环 */
+
     }
 }
 
@@ -722,7 +759,7 @@ static void stream_send_one(uint32_t now)
         ph = (uint32_t)(g_baro.last_pa * 0.5f + 0.5f);
     put16(b, 7, (uint16_t)(ph > 65535 ? 65535 : ph));
     put16(b, 9, (uint16_t)(int16_t)lroundf(g_baro.last_tc * 100.0f));
-    b[11] = 10;                                  /* 采样间隔 ms（主循环 10 ms = 100 Hz） */
+    b[11] = g_stream_itv;                        /* 采样间隔 ms（按请求速率抽取后 5/10/20…） */
     b[12] = 0;
     for (int i = 0; i < n; i++)
         memcpy(&b[STREAM_HDR + 12 * i], g_stream_buf[(tail + i) % STREAM_CAP].v, 12);
@@ -885,12 +922,13 @@ static void on_cmd(const uint8_t *data, size_t len)
             g_stream_on = false;
             ESP_LOGI(TAG, "命令：停止原始 IMU 流");
         } else {
-            if (hz > 100) hz = 100;              /* 主循环 100 Hz，再高也没有新样本 */
+            if (hz > 200) hz = 200;              /* 主循环 5 ms = 200 Hz 上限 */
+            g_stream_req_hz = hz;
             g_stream_head = g_stream_tail = 0;
             g_stream_seq = 0;
             g_st_pushed = g_st_sent = g_st_frames = 0;
             g_stream_on = true;
-            ESP_LOGI(TAG, "命令：开始原始 IMU 流（要 %u Hz，按 100 Hz 采；MTU=%d → 每帧 %d 样本）",
+            ESP_LOGI(TAG, "命令：开始原始 IMU 流（要 %u Hz；MTU=%d → 每帧最多 %d 样本）",
                      (unsigned)hz, ble_mtu(), (ble_mtu() - 3 - STREAM_HDR) / 12);
         }
     } else if (cmd == 0x0B && len >= 1) {

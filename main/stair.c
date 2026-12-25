@@ -316,8 +316,13 @@ static void feed_signal(stair_t *s, uint32_t ms, float raw)
 {
     g_s = s;
     s_imu_seen = true;
-    if (!s->grav_init) { s->grav_lp = raw; s->grav_init = true; }
-    s->grav_lp = 0.9f * s->grav_lp + 0.1f * raw;      // 重力（信号的慢分量）
+    if (!s->grav_init) { s->grav_lp = raw; s->grav_init = true; s->grav_ms = ms; }
+    /* 重力（信号的慢分量）：时间常数 100 ms；10 ms 喂一次 α=0.095（≈原来的 0.1），200 Hz 时 α≈0.049 */
+    uint32_t gdt = (ms > s->grav_ms) ? (ms - s->grav_ms) : 10;
+    if (gdt > 100) gdt = 100;
+    s->grav_ms = ms;
+    float ga = 1.0f - expf(-(float)gdt * 0.01f);
+    s->grav_lp += ga * (raw - s->grav_lp);
     float lin = raw - s->grav_lp;
 
     /* 1 s 内的峰值，用来做自适应阈值：轻走重走都不用调参 */

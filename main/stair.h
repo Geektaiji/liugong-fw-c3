@@ -27,6 +27,7 @@ typedef struct {
     uint32_t prev_step_ms;
     float lin_max;          // 自适应阈值的峰值窗
     uint32_t lin_max_ms;
+    uint32_t grav_ms;        // 上次喂数时刻（grav_lp 用时间常数，不写死 100 Hz）
     uint32_t stair_prev_ms;
     int hist[10];           // 最近 10 步：1 台阶 / 0 平地
     int hist_n;
