@@ -14,4 +14,5 @@ typedef void (*ble_cmd_cb_t)(const uint8_t *data, size_t len);
 bool ble_start(ble_cmd_cb_t on_cmd);
 void ble_notify(const uint8_t *data, size_t len);
 bool ble_connected(void);
+int  ble_mtu(void);
 const char *ble_dev_name(void);

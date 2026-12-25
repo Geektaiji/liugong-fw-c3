@@ -142,6 +142,23 @@ static bool g_raw_dump_on;
 static uint16_t g_raw_idx, g_raw_token;
 static volatile uint8_t g_raw_mark;
 static volatile float g_raw_vert, g_raw_mag;
+/* ---------- 原始 IMU 流（BLE 0xCE 帧；手机端可选订阅） ----------
+ * RX 0x10 <u16 hz LE>：0 = 停，>0 = 开始（主循环 100 Hz 上限，实际总按 100 Hz 采）
+ * 帧（小端）：[0]=0xCE [1]=seq [2]=n [3..6]=t0(ms,u32) [7..8]=气压 Pa/2(0=无)
+ *   [9..10]=温度*100(i16) [11]=采样间隔 ms [12]=flags(0)
+ *   [13..] n × {ax,ay,az (mg,i16), gx,gy,gz (0.1dps,i16)}
+ * 一帧样本数按协商 MTU：n = (mtu-3-13)/12（MTU 247 → 19 个）；攒满 5 个或最老样本 30 ms 就发。
+ * 和 1 Hz 的 0xA5 结果包并存（tag 不同，App 按首字节区分）。
+ */
+#define STREAM_TAG 0xCE
+#define STREAM_HDR 13
+#define STREAM_CAP 64
+typedef struct { uint32_t t_ms; int16_t v[6]; } stream_smp_t;
+static stream_smp_t g_stream_buf[STREAM_CAP];
+static volatile uint8_t g_stream_head, g_stream_tail;
+static volatile bool g_stream_on;
+static uint8_t g_stream_seq;
+static uint32_t g_st_pushed, g_st_sent, g_st_frames;
 static float g_pa_lp;                /* 1 s 平滑气压（楼层标定取点用） */
 static bool  g_pa_lp_init;
 static float g_floor_mark[2];        /* 楼层标定：一层/二层气压 */
@@ -449,6 +466,21 @@ static void sensor_task(void *arg)
                     g_raw_vert = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
                 }
                 g_raw_mag = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+                if (g_stream_on) {                 /* 100 Hz 原始 IMU 入环形缓冲，report_task 组帧发 */
+                    uint8_t nx = (uint8_t)(g_stream_head + 1);          /* 自由跑的 8 位计数，取模只用来索引 */
+                    if ((uint8_t)(nx - g_stream_tail) < STREAM_CAP) {   /* head/tail 同为自由计数才能正确判满 */
+                        stream_smp_t *ss = &g_stream_buf[g_stream_head % STREAM_CAP];
+                        ss->t_ms = t;
+                        ss->v[0] = (int16_t)lroundf(a[0] * 1000.0f);
+                        ss->v[1] = (int16_t)lroundf(a[1] * 1000.0f);
+                        ss->v[2] = (int16_t)lroundf(a[2] * 1000.0f);
+                        ss->v[3] = (int16_t)lroundf(g[0] * 10.0f);
+                        ss->v[4] = (int16_t)lroundf(g[1] * 10.0f);
+                        ss->v[5] = (int16_t)lroundf(g[2] * 10.0f);
+                        g_stream_head = nx;
+                        g_st_pushed++;
+                    }
+                }
 #if VOFA_OUTPUT
                 /* VOFA+ FireWater 文本帧：逗号分隔、\n 结尾，一行 9 通道 */
                 float vroll = atan2f(a[1], a[2]) * 57.29578f;
@@ -665,15 +697,63 @@ static void build_packet(uint8_t *b)
     b[19] = 0xA5;
 }
 
+/* 从环形缓冲组一帧 0xCE 发出去（攒满 5 个或最老 30 ms 才发，别 100 次/秒空发） */
+static void stream_send_one(uint32_t now)
+{
+    if (!ble_connected()) { g_stream_on = false; g_stream_head = g_stream_tail = 0; return; }
+    uint8_t head = g_stream_head, tail = g_stream_tail;
+    int avail = (uint8_t)(head - tail);
+    if (avail == 0) return;
+    int maxn = (ble_mtu() - 3 - STREAM_HDR) / 12;
+    if (maxn < 1) return;                        /* MTU 太小：手机先 requestMtu(247) */
+    if (maxn > STREAM_CAP - 1) maxn = STREAM_CAP - 1;
+    stream_smp_t *oldest = &g_stream_buf[tail % STREAM_CAP];
+    if (avail < 5 && (uint32_t)(now - oldest->t_ms) < 30) return;
+    int n = avail < maxn ? avail : maxn;
+    static uint8_t b[STREAM_HDR + 12 * STREAM_CAP];   // 静态：单写者（report_task），别压 3 KB 任务栈
+    b[0] = STREAM_TAG;
+    b[1] = ++g_stream_seq;
+    b[2] = (uint8_t)n;
+    uint32_t t0 = oldest->t_ms;
+    b[3] = (uint8_t)(t0 & 0xFF); b[4] = (uint8_t)((t0 >> 8) & 0xFF);
+    b[5] = (uint8_t)((t0 >> 16) & 0xFF); b[6] = (uint8_t)((t0 >> 24) & 0xFF);
+    uint32_t ph = 0;
+    if (g_baro.ok && g_baro.last_pa > 30000.0f && g_baro.last_pa < 120000.0f)
+        ph = (uint32_t)(g_baro.last_pa * 0.5f + 0.5f);
+    put16(b, 7, (uint16_t)(ph > 65535 ? 65535 : ph));
+    put16(b, 9, (uint16_t)(int16_t)lroundf(g_baro.last_tc * 100.0f));
+    b[11] = 10;                                  /* 采样间隔 ms（主循环 10 ms = 100 Hz） */
+    b[12] = 0;
+    for (int i = 0; i < n; i++)
+        memcpy(&b[STREAM_HDR + 12 * i], g_stream_buf[(tail + i) % STREAM_CAP].v, 12);
+    g_stream_tail = (uint8_t)(tail + n);
+    g_st_sent += (uint32_t)n; g_st_frames++;
+    ble_notify(b, (size_t)(STREAM_HDR + 12 * n));
+}
+
 static void report_task(void *arg)
 {
     (void)arg;
     uint8_t pkt[20];
+    uint32_t last_pkt = 0;
     while (1) {
-        battery_update();
-        build_packet(pkt);
-        ble_notify(pkt, sizeof(pkt));
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        uint32_t t = now_ms();
+        if (t - last_pkt >= 1000) {              /* 结果包仍是 1 Hz，老 App 不受影响 */
+            last_pkt = t;
+            battery_update();
+            build_packet(pkt);
+            ble_notify(pkt, sizeof(pkt));
+        }
+        if (g_stream_on) stream_send_one(t);     /* 原始 IMU 流：10 ms 节拍送 */
+        static uint32_t last_log;
+        if (t - last_log >= 2000) {
+            last_log = t;
+            if (g_stream_on)
+                ESP_LOGI(TAG, "stream: pushed=%lu sent=%lu frames=%lu avail=%d mtu=%d",
+                         (unsigned long)g_st_pushed, (unsigned long)g_st_sent,
+                         (unsigned long)g_st_frames, (int)(uint8_t)(g_stream_head - g_stream_tail), ble_mtu());
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 
@@ -799,6 +879,20 @@ static void on_cmd(const uint8_t *data, size_t len)
         if (len == 3) req.token = (uint16_t)data[1] | ((uint16_t)data[2] << 8);
         if (!g_calib_cmds || xQueueSend(g_calib_cmds, &req, 0) != pdPASS)
             ESP_LOGW(TAG, "标定命令队列不可用");
+    } else if (cmd == 0x10 && len >= 2) {
+        uint16_t hz = (len >= 3) ? (uint16_t)(data[1] | (data[2] << 8)) : (uint16_t)data[1];
+        if (hz == 0) {
+            g_stream_on = false;
+            ESP_LOGI(TAG, "命令：停止原始 IMU 流");
+        } else {
+            if (hz > 100) hz = 100;              /* 主循环 100 Hz，再高也没有新样本 */
+            g_stream_head = g_stream_tail = 0;
+            g_stream_seq = 0;
+            g_st_pushed = g_st_sent = g_st_frames = 0;
+            g_stream_on = true;
+            ESP_LOGI(TAG, "命令：开始原始 IMU 流（要 %u Hz，按 100 Hz 采；MTU=%d → 每帧 %d 样本）",
+                     (unsigned)hz, ble_mtu(), (ble_mtu() - 3 - STREAM_HDR) / 12);
+        }
     } else if (cmd == 0x0B && len >= 1) {
         g_raw_dump_on = false;
         g_raw_n = 0;
@@ -1019,7 +1113,7 @@ void app_main(void)
     xTaskCreate(btn_task, "btn", 3072, NULL, 3, NULL);
     g_calib_cmds = xQueueCreate(8, sizeof(calib_cmd_t));
     xTaskCreate(sensor_task, "sensor", 4096, NULL, 6, NULL);
-    xTaskCreate(report_task, "report", 3072, NULL, 4, NULL);
+    xTaskCreate(report_task, "report", 4096, NULL, 4, NULL);
 
     g_ble_ok = ble_start(on_cmd);
     if (!g_ble_ok) ESP_LOGE(TAG, "BLE 启动失败（LED 会 5 Hz 快闪）");

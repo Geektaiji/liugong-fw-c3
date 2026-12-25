@@ -18,6 +18,7 @@ static const char *TAG = "ble";
 
 static uint8_t s_addr_type;
 static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
+static int s_mtu = 23;         /* 协商后的 ATT MTU（默认 23=20 字节负载） */
 static uint16_t s_tx_handle;
 static bool s_subscribed;
 static ble_cmd_cb_t s_on_cmd;
@@ -156,6 +157,7 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
         return 0;
 
     case BLE_GAP_EVENT_MTU:
+        s_mtu = ev->mtu.value;
         ESP_LOGI(TAG, "MTU=%d", ev->mtu.value);
         return 0;
 
@@ -222,4 +224,5 @@ void ble_notify(const uint8_t *data, size_t len)
 }
 
 bool ble_connected(void) { return s_conn != BLE_HS_CONN_HANDLE_NONE; }
+int ble_mtu(void) { return s_mtu; }
 const char *ble_dev_name(void) { return s_name; }
